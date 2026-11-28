@@ -204,12 +204,11 @@ Always run from the executable directory (RomFS index, patches, and translator p
 
 ```bash
 cd build/<ver>
-TOTK_ASYNC_PREEMPT=0 ./totk
+./totk
 ```
 
 | Variable / file | Purpose |
 |-----------------|--------|
-| `TOTK_ASYNC_PREEMPT=0` | **Required on Linux** for now (async guest preemption not implemented yet). |
 | `build/<ver>/totk.ini` | Settings from the in-game menu (F1) and options; see [totk.ini.example](../totk.ini.example). |
 | `build/profile/` | Saves for v121; other versions use `build/profile-<ver>/`. |
 | `build/<ver>/logs/totk.log` | Host log file. |
@@ -221,16 +220,14 @@ With [MangoHud](https://github.com/flightlessmango/MangoHud) installed:
 
 ```bash
 cd build/<ver>
-TOTK_ASYNC_PREEMPT=0 mangohud ./totk
+mangohud ./totk
 ```
 
 Keep the window focused when possible; unfocused windows affect mouse capture behavior.
 
 ## Known Linux limitations
 
-- Switch software keyboard (`nn::swkbd`): **stub** — in-game text entry may not work.
-- Guest **write-watch** is implemented in software (correct but may affect performance).
-- Some test probes (`--probe-services` for swkbd) may fail; gameplay can still work.
+- Linux 6.7 or later: the guest write watch uses userfaultfd write protection with `PAGEMAP_SCAN`.
 - NVIDIA: occasional `--prepare-shaders` crash on one vertex shader; report with logs if it happens in-game.
 
 ## Layout

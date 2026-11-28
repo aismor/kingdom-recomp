@@ -3,8 +3,8 @@
 Fetches the pinned commit into toolchain/src/hactool, resets it (local changes and build output there are discarded),
 applies portable.patch (MacNativeGames' Windows-relevant changes) and unicode.patch (ours), and builds a static exe
 with MSYS2 UCRT64 gcc; mbedtls comes with hactool's tree. The exe and hactool's LICENSE go to toolchain/hactool, where
-tools/extract.py and tools/make_release.py take them. Run with .venv. On Linux: the system's cc (or --cc) and make
-build toolchain/hactool/hactool (unicode.patch only adds a Windows manifest, under EXEEXT .exe).
+tools/extract.py and tools/make_release.py take them. Run with .venv. On Linux: the system's cc and make build
+toolchain/hactool/hactool (unicode.patch only adds a Windows manifest, under EXEEXT .exe).
 
   python tools/build_hactool.py [--src DIR] [--out DIR]
 """
@@ -71,9 +71,8 @@ def main():
         env = dict(os.environ, MSYSTEM='UCRT64', CHERE_INVOKING='1')
         r = subprocess.run([str(MSYS_BASH), '-lc', f'make {jobs}'], cwd=src, env=env, capture_output=True, text=True)
     else:
-        # CC= on the command line: the bundled mbedtls's own make reads it too
         r = subprocess.run(['make', jobs, *([f'CC={args.cc}'] if args.cc else [])], cwd=src, capture_output=True,
-                           text=True)
+                           text=True)   # CC= on the command line: the bundled mbedtls's own make reads it too
     (src / 'build.log').write_text(r.stdout + r.stderr, encoding='utf-8')
     if r.returncode:
         sys.exit(f'make failed ({r.returncode}); log: {src / "build.log"}')

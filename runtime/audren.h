@@ -3,10 +3,10 @@
 // audren:u, the audio renderer service: RequestUpdate wire formats, the server-side
 // renderer state, and the mixer interface (audio_mixer.c: the real mixer with SDL3 output).
 #pragma once
-#include "os.h"
 #include <stdint.h>
 
 #include "ipc.h"
+#include "platform/platform.h"
 
 typedef struct {
     int32_t sample_rate, sample_count, mix_buffer_count, submix_count, voice_count, sink_count, effect_count,
@@ -145,14 +145,16 @@ typedef struct {
     uint32_t consumed, drops;
     struct { int16_t history[2]; int32_t buffer; uint64_t at; } adpcm;   // DSP-ADPCM decode cursor (buffer slot, next sample) and history
     float biquad_state[2][6][2];   // filter, channel: transposed direct-form II delays
+    uint64_t cat_address, cat_extra;   // the wave buffer and coefficients voice_category (audio_mixer.c) last classified
+    uint8_t cat;                       // their AUDIO_CAT_*, 0 until classified; voice_reset clears it
 } ServerVoice;
 enum { SV_STOPPED, SV_STARTED, SV_PAUSED, SV_STOPPING };
 
 typedef struct AudioRenderer {
     AudrenParameter param;
-    SRWLOCK lock;
-    HANDLE thread;
-    volatile long running;
+    PlatMutex lock;
+    PlatThread *thread;
+    volatile int32_t running;
     uint32_t state, revision, time_limit, event;   // state 0 started, 1 stopped; event: writable handle
     int logged;
     uint64_t behavior_flags, elapsed_frames;
@@ -184,5 +186,10 @@ void audio_mixer_render(AudioRenderer *r, double seconds);   // after audio_voic
 // many ns (the ring is at its target), -1 leaves the pace to the render thread's timer (no device, renderer stopped,
 // device stalled).
 int64_t audio_mixer_pace_ns(AudioRenderer *r, uint64_t now);
+// The playback devices SDL lists now, by name (TOTK_AUDIO_DEVICE takes one), at most max; 0 while SDL audio is not up
+// (TOTK_AUDIO=none). Any thread; the Sound tab of the menu lists them.
+enum { AUDIO_DEVICE_NAME_MAX = 256 };
+int audio_output_devices(char (*names)[AUDIO_DEVICE_NAME_MAX], int max);
+uint64_t audio_voice_consumed(const AudioRenderer *r, ServerVoice *v, int frames);   // source samples over one frame; advances v->fraction
 int audio_buffer_empty(const AudrenWaveBuffer *b);   // no samples to decode: played as soon as it is reached
 void audio_device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);   // IAudioDevice

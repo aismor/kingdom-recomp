@@ -5,7 +5,7 @@
 // (linear texel layout, GENERAL layout; block-linear storage is only converted when a mirrored texture is uploaded). So a
 // copy is one Vulkan transfer command and the pitch of a buffer side comes from the payload (OP_COPY_STRIDE or the
 // tight row). Every copy ends the open pass and starts with a full barrier. Destinations: an image is marked
-// GPU-written at record time; a CPU-visible buffer range is reported to vk_guest_written once the GPU is done (write
+// GPU-written at record time; a CPU-visible buffer range is reported to vk_gpu_written once the GPU is done (write
 // watch does not see GPU writes, textures stored there re-upload).
 //
 // Events and counters are CPU-visible side effects. Their values go into guest memory on the completion thread through
@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_tex.h"
@@ -48,7 +49,7 @@
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
 
 static void warn_once(int key, const char *fmt, ...) {
-    static volatile long seen[W_COUNT];
+    static volatile int32_t seen[W_COUNT];
     if (__atomic_exchange_n(&seen[key], 1, __ATOMIC_RELAXED)) return;
     char msg[256];
     va_list ap;
@@ -66,17 +67,19 @@ typedef struct { uint64_t addr, size; } Range;
 
 static void guest_written_cb(void *arg) {
     Range *r = arg;
-    vk_guest_written(r->addr, r->size);
+    vk_gpu_written(r->addr, r->size);
     free(r);
 }
 
 // The GPU wrote [addr, addr+size) of CPU-visible memory: tell the texture cache once the fence is reached.
 static void note_gpu_write(VkExec *ex, uint64_t addr, uint64_t size) {
-    vk_usnap_drop(addr, size);
+    if (!ex->chunked) vk_usnap_drop(addr, size);   // a chunk: the scan dropped it in its place
+    vk_exec_ub_foreign(ex, addr, size);
     if (nvn_gpu_only(addr)) return;
     Range *r = malloc(sizeof *r);
     if (!r) rt_fatal("vk: out of memory");
     *r = (Range){addr, size};
+    vk_mem_gpu_pending(addr, size);
     vk_completion_add(ex->fence, guest_written_cb, r);
 }
 
@@ -90,9 +93,11 @@ static void event_cb(void *arg) {
 }
 
 // NVNcounterData = {counter, timestamp}; timestamps are Tegra 19.2 MHz ticks (the base of GetSystemTick).
+static uint64_t counter_last;   // the newest timestamp written (completion thread), for the bound below
 static void write_counter(uint64_t addr, uint64_t counter) {
     uint64_t rec[2] = {counter, (uint64_t)((unsigned __int128)kern_now_ns() * 12 / 625)};
     memcpy((void *)(uintptr_t)addr, rec, sizeof rec);
+    __atomic_store_n(&counter_last, rec[1], __ATOMIC_RELEASE);
 }
 
 static void counter_cb(void *arg) {
@@ -102,10 +107,20 @@ static void counter_cb(void *arg) {
 }
 
 // Reports queued by the replay that the GPU has not finished. The condition of RENDER_COND reads a timestamp one as 0
-// and a samples-passed one as unknown.
+// and a samples-passed one as unknown. The replay thread writes the ring; game threads read it too
+// (vk_counter_timestamp): an entry's fence is stored before its address, so a reader that finds the address sees its
+// fence or a newer one, and an entry caught in between is judged by the newer fence (pending, the safe side).
 #define PENDING 256
 static struct { uint64_t addr, fence; int unknown; } pending[PENDING];
 static unsigned pending_head;
+
+static void pending_add(uint64_t addr, uint64_t fence, int unknown) {
+    unsigned i = pending_head % PENDING;
+    __atomic_store_n(&pending[i].fence, fence, __ATOMIC_RELAXED);
+    pending[i].unknown = unknown;
+    __atomic_store_n(&pending[i].addr, addr, __ATOMIC_RELEASE);
+    __atomic_store_n(&pending_head, pending_head + 1, __ATOMIC_RELEASE);
+}
 
 // ---- occlusion counts (samples passed)
 //
@@ -127,13 +142,6 @@ static int oq_state;                     // 0 not set up, 1 counting available, 
 static VkQueryControlFlags oq_flags;
 static volatile uint8_t oq_busy[OQ_N];   // from begin until the completion thread read and reset the slot
 static uint32_t oq_next;                 // replay: next ring slot
-static int oq_counting;                  // replay: draws are counted (a reset since the last report, or oq_keep)
-static int oq_reported;                  // replay: a samples-passed report since the last reset
-static int oq_keep;                      // replay: the game reported twice without a reset: count every draw
-static int oq_open = -1;                 // replay: the slot whose query is active in the open pass
-static uint32_t *oq_seg;                 // replay: slots closed since the last report or reset
-static uint32_t oq_nseg, oq_capseg;
-static int oq_lost;                      // replay: the segment missed a draw (ring full)
 static uint64_t oq_count;                // completion thread: samples since the last reset
 
 typedef struct { uint64_t addr; int reset, lost; uint32_t n; uint32_t q[]; } OqSegment;
@@ -164,39 +172,49 @@ static int oq_ready(void) {
 }
 
 static void oq_close(VkExec *ex) {
-    if (oq_open < 0) return;
-    vkCmdEndQuery(ex->cb, oq_pool, (uint32_t)oq_open);
+    if (ex->oq_open < 0) return;
+    vkCmdEndQuery(ex->cb, oq_pool, (uint32_t)ex->oq_open);
     ex->recorded++;
-    if (oq_nseg == oq_capseg) {
-        oq_capseg = oq_capseg ? oq_capseg * 2 : 64;
-        oq_seg = realloc(oq_seg, sizeof *oq_seg * oq_capseg);
-        if (!oq_seg) rt_fatal("vk: out of memory");
+    if (ex->oq_nseg == ex->oq_capseg) {
+        ex->oq_capseg = ex->oq_capseg ? ex->oq_capseg * 2 : 64;
+        ex->oq_seg = realloc(ex->oq_seg, sizeof *ex->oq_seg * ex->oq_capseg);
+        if (!ex->oq_seg) rt_fatal("vk: out of memory");
     }
-    oq_seg[oq_nseg++] = (uint32_t)oq_open;
-    oq_open = -1;
+    ex->oq_seg[ex->oq_nseg++] = (uint32_t)ex->oq_open;
+    ex->oq_open = -1;
 }
 
 void vk_exec_oq_draw(VkExec *ex) {
-    if (!oq_counting || oq_open >= 0) return;
-    uint32_t q = oq_next % OQ_N;
-    if (__atomic_load_n(&oq_busy[q], __ATOMIC_ACQUIRE)) {
+    if (!ex->oq_counting || ex->oq_open >= 0) return;
+    uint32_t q = __atomic_fetch_add(&oq_next, 1, __ATOMIC_RELAXED) % OQ_N;   // threads recording chunks take slots too
+    if (__atomic_exchange_n(&oq_busy[q], 1, __ATOMIC_ACQUIRE)) {
         warn_once(W_QUERY, "occlusion query ring full: draws left uncounted");
-        oq_lost = 1;
+        ex->oq_lost = 1;
         return;
     }
-    oq_busy[q] = 1;
-    oq_next++;
     vkCmdBeginQuery(ex->cb, oq_pool, q, oq_flags);
     ex->recorded++;
-    oq_open = (int)q;
+    ex->oq_open = (int)q;
 }
 
 void vk_exec_oq_pass_end(VkExec *ex) { oq_close(ex); }
 
+static void oq_segment(VkExec *ex, uint64_t addr, int reset);
+
+// The queries a chunk closed: the completion thread adds them to the count before the next chunk's (vk_exec.c).
+void vk_exec_oq_flush(VkExec *ex) {
+    if (ex->oq_nseg || ex->oq_lost) oq_segment(ex, 0, 0);
+}
+
+void vk_exec_oq_forget(VkExec *ex) {
+    ex->oq_counting = ex->oq_reported = ex->oq_keep = 0, ex->oq_open = -1;
+    ex->oq_nseg = 0, ex->oq_lost = 0;
+}
+
 void vk_exec_xfer_shutdown(void) {
     if (oq_state > 0) vkDestroyQueryPool(vk_ctx()->device, oq_pool, NULL);
-    oq_pool = VK_NULL_HANDLE, oq_state = 0, oq_next = 0, oq_counting = oq_reported = oq_keep = 0, oq_open = -1;
-    oq_nseg = 0, oq_lost = 0, oq_count = 0;
+    oq_pool = VK_NULL_HANDLE, oq_state = 0, oq_next = 0, oq_count = 0;
+    vk_exec_contexts(vk_exec_oq_forget);
     memset((void *)oq_busy, 0, sizeof oq_busy);
 }
 
@@ -211,7 +229,10 @@ static void oq_cb(void *arg) {
         // completion thread, and with it every later callback, for good. It counts as visible (one sample).
         VkResult r = vkGetQueryPoolResults(dev, oq_pool, s->q[i], j - i, sizeof v, v, 2 * sizeof v[0],
                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        if (r != VK_SUCCESS && r != VK_NOT_READY) rt_fatal("vk: occlusion query results failed (%d)", (int)r);
+        if (r != VK_SUCCESS && r != VK_NOT_READY) {
+            vk_device_fault_report(r);
+            rt_fatal("vk: occlusion query results failed (%d)", (int)r);
+        }
         vkResetQueryPool(dev, oq_pool, s->q[i], j - i);
         for (uint32_t k = i; k < j; k++) {
             if (v[2 * (k - i) + 1]) sum += v[2 * (k - i)];
@@ -235,36 +256,41 @@ static void oq_cb(void *arg) {
 // Hands the segment to the completion thread with a report (addr; 0: no CPU-visible memory) or a reset.
 static void oq_segment(VkExec *ex, uint64_t addr, int reset) {
     oq_close(ex);
-    OqSegment *s = malloc(sizeof *s + sizeof *s->q * oq_nseg);
+    OqSegment *s = malloc(sizeof *s + sizeof *s->q * ex->oq_nseg);
     if (!s) rt_fatal("vk: out of memory");
-    s->addr = addr, s->reset = reset, s->lost = oq_lost, s->n = oq_nseg;
-    memcpy(s->q, oq_seg, sizeof *s->q * oq_nseg);
-    oq_nseg = 0, oq_lost = 0;
+    s->addr = addr, s->reset = reset, s->lost = ex->oq_lost, s->n = ex->oq_nseg;
+    memcpy(s->q, ex->oq_seg, sizeof *s->q * ex->oq_nseg);
+    ex->oq_nseg = 0, ex->oq_lost = 0;
     vk_completion_add(ex->fence, oq_cb, s);
 }
 
 static void reset_counter(VkExec *ex, const p_reset_counter *p) {
     if (p->type != NVN_COUNTER_TYPE_SAMPLES_PASSED || !oq_ready()) return;
     oq_segment(ex, 0, 1);
-    oq_counting = 1, oq_reported = 0;
+    ex->oq_counting = 1, ex->oq_reported = 0;
 }
 
 // A samples-passed report: the segment goes with it (addr 0: no CPU-visible memory) and counting stops until the next
 // reset, unless reports came without resets before.
+static void oq_report_state(VkExec *ex) {
+    if (ex->oq_reported && !ex->oq_keep) {
+        ex->oq_keep = 1;
+        LOG_ONCE("vk: samples passed reported twice without a reset: counting every draw from now on");
+    }
+    ex->oq_reported = 1;
+    if (!ex->oq_keep) ex->oq_counting = 0;
+}
+
 static void oq_report(VkExec *ex, uint64_t addr) {
     oq_segment(ex, addr, 0);
-    if (oq_reported && !oq_keep) {
-        oq_keep = 1;
-        rt_log("vk: samples passed reported twice without a reset: counting every draw from now on");
-    }
-    oq_reported = 1;
-    if (!oq_keep) oq_counting = 0;
+    oq_report_state(ex);
 }
 
 static void signal_event(VkExec *ex, const p_signal_event *p) {
     EventWrite *e = malloc(sizeof *e);
     if (!e) rt_fatal("vk: out of memory");
     *e = (EventWrite){p->val, p->mode, p->value};
+    if (vk_ahead_on) vk_ahead_gpu_write((uintptr_t)p->val, sizeof *p->val, AHW_EVENT, ex->fence);
     vk_completion_add(ex->fence, event_cb, e);
 }
 
@@ -278,6 +304,8 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
     if (!vk_mem_resolve(p->addr, sizeof(NVNcounterData), &m))
         rt_fatal("vk: counter report at %#llx is in no memory pool", (unsigned long long)p->addr);
     vk_mem_count(m.cls, VK_MUSE_GPU_WRITE, sizeof(NVNcounterData));
+    if (vk_ahead_on) vk_ahead_gpu_write(p->addr, sizeof(NVNcounterData), samples ? AHW_SAMPLES : AHW_COUNTER, ex->fence);
+    if (samples && vk_ahead_g.queries) vk_ahead_query(ex->fence);   // the in-place frame wait waits up to it
     if (samples) oq_report(ex, p->addr);
     else {
         uint64_t *a = malloc(sizeof *a);
@@ -285,7 +313,84 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
         *a = p->addr;
         vk_completion_add(ex->fence, counter_cb, a);
     }
-    pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};
+    if (!ex->chunked) pending_add(p->addr, ex->fence, samples);   // else the scan's
+}
+
+// ---- timestamps read one frame early (TOTK_SYNC_AHEAD)
+//
+// A report lands in guest memory when its submission's fence completes (write_counter). With the frame wait one frame
+// late the game reads timestamps of work the GPU may not have finished. TotK's GPU time for its dynamic resolution
+// controller (1.4.3 main+0xa1a50, 1.2.1 main+0x972bac) converts the end and then the begin report of a pair it issued
+// two updates before, subtracts them unsigned and zeroes both reports. An end not written yet reads 0, and one written
+// after the zeroing leaves the value of the report before it for the next read: either way the difference wraps to
+// about 2^64, the controller sees an over-budget frame, and two of those in a row drop the game to its lowest quality
+// level until 60 good frames bring it back (the half-second blur of #1123). Measured on 1.4.3 (islands): 12-20
+// wrapped pairs in 40 s with the late wait, none without it.
+//
+// Every read is kept consistent with the order of the reports. At each frame wait the bound B becomes the newest
+// timestamp written so far. A read of a report that holds 0, holds a time after B, or whose newest replayed report is
+// not done yet reads B instead. Every report done before B was taken is written and holds at most B, so of two reports
+// in submission order the first never reads later than the second: the difference lies between 0 and what the exact
+// wait gives, never wrapped. Reports the exact wait would also have covered read as they are. Only the converted value
+// changes (nvnDeviceGetTimestampInNanoseconds); guest memory, RENDER_COND and samples-passed counts stay as they were.
+// TOTK_SYNC_AHEAD_TIMESTAMPS: 1 (default; acts only with the frame wait late), 0 off, check: counts what it would
+// replace and leaves the reads as they are.
+static uint64_t ts_bound;   // 0: off
+static int ts_mode = -1;    // 0 off, 1 on, 2 check
+static struct { uint64_t reads, zero, later, pending, last_log; } ts_stat;   // game threads, approximate counts
+
+static int ts_on(void) {
+    if (ts_mode < 0) {
+        const char *v = cfg_get("TOTK_SYNC_AHEAD_TIMESTAMPS");
+        ts_mode = !v || !*v ? 1 : !strcmp(v, "check") ? 2 : strcmp(v, "0") != 0;
+        rt_log("sync-ahead: timestamps the game reads before their frame is done read as the newest one written at "
+               "the frame wait: %s", ts_mode == 2 ? "check (counted, not replaced)" : ts_mode ? "on" : "off");
+    }
+    return ts_mode;
+}
+
+void vk_counter_frame(void) {
+    if (ts_on()) __atomic_store_n(&ts_bound, __atomic_load_n(&counter_last, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
+// 1: the newest replayed report to addr is not done
+static int report_pending(uint64_t addr) {
+    uint64_t done = vk_sync_fence_done();
+    unsigned head = __atomic_load_n(&pending_head, __ATOMIC_ACQUIRE);
+    for (unsigned k = 1; k <= PENDING; k++) {   // newest first: the last report to addr decides
+        unsigned i = (head - k) % PENDING;
+        if (__atomic_load_n(&pending[i].addr, __ATOMIC_ACQUIRE) == addr)
+            return __atomic_load_n(&pending[i].fence, __ATOMIC_RELAXED) > done;
+    }
+    return 0;
+}
+
+static void ts_log(const char *when) {
+    rt_log("sync-ahead: timestamps %s: %llu reads, %s %llu (zero %llu, after the bound %llu, report not done %llu)", when,
+           (unsigned long long)ts_stat.reads, ts_mode == 2 ? "would be replaced" : "replaced",
+           (unsigned long long)(ts_stat.zero + ts_stat.later + ts_stat.pending), (unsigned long long)ts_stat.zero,
+           (unsigned long long)ts_stat.later, (unsigned long long)ts_stat.pending);
+}
+
+uint64_t vk_counter_timestamp(uint64_t addr, uint64_t t) {
+    uint64_t b = __atomic_load_n(&ts_bound, __ATOMIC_ACQUIRE);
+    if (!b) return t;
+    ts_stat.reads++;
+    int why = !t ? 1 : t > b ? 2 : report_pending(addr) ? 3 : 0;
+    if (why == 1) ts_stat.zero++;
+    else if (why == 2) ts_stat.later++;
+    else if (why == 3) ts_stat.pending++;
+    uint64_t now = kern_now_ns();
+    if (now - ts_stat.last_log > 30000000000ull) {   // every 30 s of host time
+        if (ts_stat.last_log) ts_log("so far");
+        ts_stat.last_log = now;
+    }
+    return why && ts_mode == 1 ? b : t;
+}
+
+void vk_counter_log(void) {
+    static int once;
+    if (ts_mode > 0 && !__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) ts_log("over the run");
 }
 
 // ---- conditional rendering
@@ -420,6 +525,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     VkBufferImageCopy c;
     VkMemSpan m;
     if (!buffer_side(ex, &s, p->src, &size, &c, &m)) return;
+    VK_AHEAD_READ(m, p->src, size, to_image ? VK_MUSE_COPY_SRC : VK_MUSE_GPU_WRITE);
     vk_mem_count(m.cls, to_image ? VK_MUSE_COPY_SRC : VK_MUSE_GPU_WRITE, size);
     vk_exec_pass_end(ex);
     vk_exec_barrier(ex);
@@ -485,6 +591,8 @@ static void copy_b2b(VkExec *ex, const p_copy_b2b *p) {
         if (n > d.avail) n = d.avail;
         VK_MEM_PICK(s);
         VK_MEM_PICK(d);
+        VK_AHEAD_READ(s, src, n, VK_MUSE_COPY_SRC);
+        VK_AHEAD_READ(d, dst, n, VK_MUSE_GPU_WRITE);
         if (s.buffer == d.buffer && s.offset < d.offset + n && d.offset < s.offset + n) {
             warn_once(W_OVERLAP, "buffer copy %#llx -> %#llx overlaps within one buffer: skipped",
                       (unsigned long long)p->src, (unsigned long long)p->dst);
@@ -525,6 +633,7 @@ static void clear_buf(VkExec *ex, const p_clear_buf *p) {
         if (!n) break;
         if (!started) vk_exec_pass_end(ex), vk_exec_barrier(ex), started = 1;
         VK_MEM_PICK(d);
+        VK_AHEAD_READ(d, dst, n, VK_MUSE_GPU_WRITE);
         vkCmdFillBuffer(ex->cb, d.buffer, d.offset, n, p->value);
         vk_mem_gpu_wrote(&d, n);
         ex->recorded++;
@@ -607,8 +716,77 @@ void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
     case OP_RENDER_COND:
         ex->render_cond = *(const p_render_cond *)payload;
         ex->has_render_cond = 1;
-        ex->render_disabled = !cond_enabled(payload);
+        ex->render_disabled = !(ex->chunked ? ex->cond[ex->cond_i++] : cond_enabled(payload));
         break;
     default: rt_fatal("vk: op %s is not a transfer", nvn_op_name(op));
     }
+}
+
+static int revive_new(const tex_t *t, uint32_t pos) { return t && t->mem && !vk_texture_revive(t, pos); }
+
+int vk_exec_xfer_revive(uint32_t op, const void *payload, uint32_t pos) {
+    if (op == OP_COPY_T2T) {
+        int n = revive_new(((const p_copy_t2t *)payload)->src, pos);
+        return revive_new(((const p_copy_t2t *)payload)->dst, pos) | n;
+    }
+    if (op == OP_COPY_B2T || op == OP_COPY_T2B) return revive_new(((const p_copy_b2t *)payload)->tex, pos);
+    if (op == OP_CLEAR_TEX) return revive_new(((const p_clear_tex *)payload)->tex, pos);
+    return 0;
+}
+
+uint64_t vk_exec_xfer_written(const VkExec *ex, uint32_t op, const void *payload, uint64_t *addr) {
+    VkMemSpan m;
+    if (op == OP_COPY_B2B) {
+        const p_copy_b2b *p = payload;
+        *addr = p->dst;
+        return vk_mem_resolve(p->src, 1, &m) && vk_mem_resolve(p->dst, 1, &m) ? p->size : 0;
+    }
+    if (op == OP_CLEAR_BUF) {
+        const p_clear_buf *p = payload;
+        *addr = p->addr;
+        return (p->addr | p->size) & 3 || !vk_mem_resolve(p->addr, 1, &m) ? 0 : p->size;
+    }
+    // COPY_T2B: the buffer side of copy_buffer_image from the texture descriptor (sub_resolve, buffer_side)
+    const p_copy_b2t *p = payload;
+    const tex_t *t = p->tex;
+    int bw, bh, bpb = t ? nvn_fmt_bpb(t->d.format, &bw, &bh) : 0;
+    *addr = p->src;
+    if (!bpb) return 0;
+    uint32_t level = p->has_view && p->view.set_levels ? p->view.base_level : 0;
+    uint32_t lw = max1((uint32_t)t->d.width >> level), lh = max1((uint32_t)t->d.height >> level);
+    const NVNcopyRegion *r = &p->r;
+    uint32_t w = r->width > 0 ? (uint32_t)r->width : r->xoffset < (int32_t)lw ? lw - (uint32_t)r->xoffset : 0;
+    uint32_t h = r->height > 0 ? (uint32_t)r->height : r->yoffset < (int32_t)lh ? lh - (uint32_t)r->yoffset : 0;
+    uint32_t nz = r->depth > 0 ? (uint32_t)r->depth : 1;
+    uint32_t wb = (w + (uint32_t)bw - 1) / (uint32_t)bw, hb = (h + (uint32_t)bh - 1) / (uint32_t)bh;
+    if (!wb || !hb) return 0;
+    uint64_t row = ex->copy_stride > 0 ? (uint64_t)ex->copy_stride : (uint64_t)wb * (uint64_t)bpb;
+    return row * hb * (nz - 1) + row * (hb - 1) + (uint64_t)wb * (uint64_t)bpb;
+}
+
+int vk_exec_xfer_scan(VkExec *ex, uint32_t op, const void *payload) {
+    switch (op) {
+    case OP_RENDER_ENABLE: ex->render_disabled = !((const p_flag *)payload)->value; break;
+    case OP_RENDER_COND: {
+        int on = cond_enabled(payload);
+        ex->render_cond = *(const p_render_cond *)payload;
+        ex->has_render_cond = 1;
+        ex->render_disabled = !on;
+        return on;
+    }
+    case OP_RESET_COUNTER:
+        if (((const p_reset_counter *)payload)->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_ready())
+            ex->oq_counting = 1, ex->oq_reported = 0;
+        break;
+    case OP_REPORT_COUNTER: {
+        const p_report_counter *p = payload;
+        int samples = p->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_ready();
+        VkMemSpan m;
+        if (!nvn_gpu_only(p->addr) && !vk_mem_resolve(p->addr, sizeof(NVNcounterData), &m)) break;   // the recording stops
+        if (samples) oq_report_state(ex);
+        if (!nvn_gpu_only(p->addr)) pending_add(p->addr, ex->fence, samples);
+        break;
+    }
+    }
+    return 1;
 }

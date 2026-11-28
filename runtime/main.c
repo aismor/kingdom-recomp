@@ -2,8 +2,13 @@
 //
 //   totk.exe [--exefs DIR] [--romfs DIR] [--profile DIR] <mode>
 //     --selftest        layout, dispatch table and host-function registry; needs no game files
+//     --probe-mods      the mods folder scan, order and switches (mods.c), the size table entries of the members of
+//                       mods' packs (restbl_probe.c); needs no game files
 //     --probe-loader    load and relocate the modules, check them against the measured 1.2.1 values
 //     --probe-kernel, --probe-ipc, --probe-services, --probe-fs    host probes
+//     --probe-discord  the Rich Presence IPC exchange; skips without a Discord client; no game files
+//     --probe-playtime  the play time file, its ticks and saves (playtime.c); needs no game files
+//     --probe-dpi       the process DPI awareness (per-monitor v2) and the primary monitor's size; no game files
 //     --probe-gfx-abi   NVN object layouts against nvn.h's reserved sizes; needs no game files
 //     --probe-nvn, --probe-nvn-tex, --probe-window, --probe-shader, --probe-vkmem, --probe-vkexec    graphics probes
 //     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
@@ -16,16 +21,20 @@
 //
 // Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
 // rt_ticks, the function profiler hook), logging, SHA-256, and the crash reporter (a vectored exception handler that
-// names the lifted function, the guest registers and the guest frame-pointer chain).
-#include "os.h"
+// names the lifted function, the host and guest registers, the machine code around the fault, the guest frame-pointer
+// chain and the memory the registers point at).
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
+#include "fs.h"
 #include "host.h"
+#include "layout.h"
+#include "loadwin.h"
 #include "platform/platform.h"
+#include "sha256.h"
 
 #define MAX_MODULES 16
 
@@ -42,13 +51,14 @@ unsigned rt_trace;
 enum { LOG_EARLY, LOG_FILE, LOG_OFF };
 static int g_log_state;
 static PlatAppend *g_log_file;
-static char g_log_path[MAX_PATH * 3];
+static char g_log_path[PLAT_PATH_MAX * 3];
 static char g_log_early[32768];
 static size_t g_log_early_n;
 static uint64_t g_log_bytes;
 
 void rt_log_raw(const char *p, size_t n) {
     fwrite(p, 1, n, stderr);
+    if (lw_taking_log) lw_log(p, n);   // the loading window's Details view (loadwin.c)
     int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
     if (state == LOG_EARLY) {
         size_t at = __atomic_fetch_add(&g_log_early_n, n, __ATOMIC_RELAXED);
@@ -96,23 +106,23 @@ const char *rt_log_path(void) {
 // Opens the log file for a game run (game = 1) and writes the buffered lines to it; anything else drops them. Runs on
 // the main thread before the boot starts other threads.
 static void log_open(int game) {
-    char dir[MAX_PATH * 3], from[MAX_PATH * 3 + 16], to[MAX_PATH * 3 + 16];
+    char dir[PLAT_PATH_MAX * 3], from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
     char *cut = NULL;
     if (game && !plat_stderr_path(dir, sizeof dir) && plat_exe_path(dir, sizeof dir)) {
-        cut = strrchr(dir, '\\');
+        cut = plat_last_sep(dir);
         char *f = strrchr(dir, '/');
         if (f > cut) cut = f;
     }
-    if (cut && (size_t)(cut - dir) + sizeof "\\logs" <= sizeof dir) {
-        strcpy(cut, "\\logs");
+    if (cut && (size_t)(cut - dir) + sizeof "/logs" <= sizeof dir) {
+        strcpy(cut, "/logs");
         plat_file_mkdir_p(dir);
         for (int i = LOG_KEEP - 1; i > 0; i--) {   // totk.3.log -> totk.4.log, ..., totk.log -> totk.1.log
-            if (i > 1) snprintf(from, sizeof from, "%s\\totk.%d.log", dir, i - 1);
-            else snprintf(from, sizeof from, "%s\\totk.log", dir);
-            snprintf(to, sizeof to, "%s\\totk.%d.log", dir, i);
+            if (i > 1) snprintf(from, sizeof from, "%s/totk.%d.log", dir, i - 1);
+            else snprintf(from, sizeof from, "%s/totk.log", dir);
+            snprintf(to, sizeof to, "%s/totk.%d.log", dir, i);
             if (plat_file_exists(from)) plat_file_replace(from, to);
         }
-        snprintf(g_log_path, sizeof g_log_path, "%s\\totk.log", dir);
+        snprintf(g_log_path, sizeof g_log_path, "%s/totk.log", dir);
         g_log_file = plat_append_open(g_log_path);
     }
     if (!g_log_file) {
@@ -144,39 +154,25 @@ static void parse_trace(void) {
     }
 }
 
-#ifdef _WIN32
-void rt_sha256(const void *p, size_t n, uint8_t out[32]) {
-    static BCRYPT_ALG_HANDLE alg;
-    BCRYPT_ALG_HANDLE a = __atomic_load_n(&alg, __ATOMIC_ACQUIRE);
-    if (!a) {
-        if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, NULL, 0)) rt_fatal("SHA-256 provider unavailable");
-        BCRYPT_ALG_HANDLE expected = NULL;
-        if (!__atomic_compare_exchange_n(&alg, &expected, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            BCryptCloseAlgorithmProvider(a, 0);
-            a = expected;
-        }
-    }
-    BCRYPT_HASH_HANDLE h;
-    if (BCryptCreateHash(a, &h, NULL, 0, NULL, 0, 0)) rt_fatal("SHA-256: BCryptCreateHash failed");
-    const uint8_t *s = p;
-    while (n) {
-        ULONG k = n > 0x40000000 ? 0x40000000 : (ULONG)n;
-        if (BCryptHashData(h, (PUCHAR)s, k, 0)) rt_fatal("SHA-256: BCryptHashData failed");
-        s += k;
-        n -= k;
-    }
-    if (BCryptFinishHash(h, out, 32, 0)) rt_fatal("SHA-256: BCryptFinishHash failed");
-    BCryptDestroyHash(h);
-}
-#endif
+void rt_sha256(const void *p, size_t n, uint8_t out[32]) { sha256(p, n, out); }
 
 // ---- configuration
 static RtConfig cfg;
 const RtConfig *rt_config(void) { return &cfg; }
 
 // ---- runtime services the generated code calls (cpu.h)
-volatile int g_fnprof = 0;
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)addr, (void)lr, (void)x0; }
+volatile int g_fnprof = 0;   // resolution.c switches it on until the game sets its render size (res_fn_hit)
+void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)lr, res_fn_hit(addr, x0); }
+
+// cpu.h RT_FPCR_NOTE: diagnostic only, the write itself takes effect as before (runtime/simd.h slow paths).
+void rt_fpcr_rmode(uint64_t fpcr, uint64_t lr) {
+    static int seen;
+    if (__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) return;
+    static const char *const mode[] = {"nearest", "+inf", "-inf", "zero"};
+    char at[128];
+    rt_log("fpcr: guest code set rounding mode %s (FPCR %#llx), in a function called from %s", mode[(fpcr >> 22) & 3],
+           (unsigned long long)fpcr, ldr_describe(lr, at, sizeof at));
+}
 
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
     char at[128], lr[128];
@@ -192,17 +188,9 @@ void rt_udf(Cpu *c, uint64_t pc) {
 // CNTPCT_EL0: the Switch counter runs at 19.2 MHz. The scale is set before main, so no thread reads it half written.
 static PlatScale tick_scale;
 
-__attribute__((constructor)) static void tick_scale_init(void) {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    tick_scale = plat_scale(19200000u, (uint64_t)f.QuadPart);
-}
+__attribute__((constructor)) static void tick_scale_init(void) { tick_scale = plat_scale(19200000u, plat_counter_hz()); }
 
-uint64_t rt_ticks(void) {
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return plat_scaled(tick_scale, (uint64_t)t.QuadPart);
-}
+uint64_t rt_ticks(void) { return plat_scaled(tick_scale, plat_counter()); }
 
 // ---- crash reporter
 typedef struct { uintptr_t host; uint64_t guest; } FnRev;
@@ -214,8 +202,9 @@ static int by_host(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-// The lifted function that contains a host code address, by the nearest function start below it.
-static uint64_t lifted_function(uintptr_t rip) {
+// The lifted function that contains a host code address, by the nearest function start below it; 0 outside the lifted
+// code. *host, when given, gets the function's host start.
+static uint64_t lifted_function_at(uintptr_t rip, uintptr_t *host) {
     if (!fn_rev) {
         static RtModule mods[MAX_MODULES];
         int n = rt_linked_modules(mods, MAX_MODULES);
@@ -228,51 +217,176 @@ static uint64_t lifted_function(uintptr_t rip) {
                 fn_rev[fn_rev_n++] = (FnRev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
         qsort(fn_rev, fn_rev_n, sizeof *fn_rev, by_host);
     }
+    // The lifted code is one range with the host code outside it (kernel.c ap_init checks that); an address above the
+    // last function start is taken for host code, which costs only the last function's body.
+    if (!fn_rev_n || rip > fn_rev[fn_rev_n - 1].host) return 0;
     uint64_t lo = 0, hi = fn_rev_n;
     while (lo < hi) {
         uint64_t mid = (lo + hi) / 2;
         if (fn_rev[mid].host <= rip) lo = mid + 1;
         else hi = mid;
     }
+    if (lo && host) *host = fn_rev[lo - 1].host;
     return lo ? fn_rev[lo - 1].guest : 0;
 }
 
-static int readable(uint64_t a, uint64_t n) {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return 0;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
-    return a + n <= (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+static uint64_t lifted_function(uintptr_t rip) { return lifted_function_at(rip, NULL); }
+
+static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
+
+// The machine code around the faulting instruction: 32 bytes before rip, then 32 from rip. The user's totk.exe is built
+// on their machine, so its offsets need not match ours; these bytes and the offset into the lifted function find the
+// same instruction in a local build of that version, and with it the guest instruction and the operands' registers.
+static void crash_code_bytes(uintptr_t rip) {
+    uint8_t b[64];
+    int before = 32;
+    if (!plat_mem_read(rip - 32, b, sizeof b)) {
+        before = 0;   // rip near the start of a mapping: the bytes from rip only
+        if (!plat_mem_read(rip, b + 32, 32)) return;
+    }
+    rt_logf("  host code at rip-%d:", before);
+    for (int i = 32 - before; i < 64; i++) rt_logf("%s%02x", i == 32 ? " | " : " ", b[i]);
+    rt_log_raw("\n", 1);
 }
 
-static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *ep) {
-    static volatile LONG busy;
-    DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
-        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
-        code != EXCEPTION_IN_PAGE_ERROR)
-        return EXCEPTION_CONTINUE_SEARCH;
-    uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
-    HMODULE self = GetModuleHandleW(NULL);
-    MODULEINFO mi;
-    if (!GetModuleInformation(GetCurrentProcess(), self, &mi, sizeof mi) || rip - (uintptr_t)mi.lpBaseOfDll >= mi.SizeOfImage)
-        return EXCEPTION_CONTINUE_SEARCH;   // not our code: leave it to the handler that expects it
-    if (InterlockedExchange(&busy, 1)) ExitProcess(71);
-    char d[160];
-    rt_logf("FATAL: exception %#lx at host %p (totk.exe+%#llx)", code, (void *)rip,
-            (unsigned long long)(rip - (uintptr_t)mi.lpBaseOfDll));
-    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
-        rt_logf(", %s address %#llx",
-                ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" : ep->ExceptionRecord->ExceptionInformation[0] == 8 ? "executing" : "reading",
-                (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+// 64 bytes around each register value that points at readable memory, as 8-byte words from 16 bytes below the value,
+// the word holding the value marked with *. Host and guest registers that land on the same window share a line. A
+// guest pointer is a host address here (the guest address space is mapped one to one), so both kinds are read alike.
+// The guest registers come from the Cpu, which the lifted code writes back only at calls and returns, so the host
+// registers carry the faulting function's live values.
+typedef struct { uint64_t start; char names[56]; uint64_t w[8]; } CrashWin;
+
+static void crash_win_add(CrashWin *wins, int *n, int cap, const char *name, uint64_t v) {
+    if (v < 0x10000 || v > 0x00007fffffffffffull) return;   // small integers and non-canonical values
+    uint64_t start = (v & ~7ull) - 16;
+    for (int i = 0; i < *n; i++)
+        if (wins[i].start == start) {
+            size_t len = strlen(wins[i].names);
+            if (len + strlen(name) + 2 < sizeof wins[i].names)
+                snprintf(wins[i].names + len, sizeof wins[i].names - len, " %s", name);
+            return;
+        }
+    if (*n == cap || !plat_mem_read(start, wins[*n].w, sizeof wins[*n].w)) return;
+    wins[*n].start = start;
+    snprintf(wins[*n].names, sizeof wins[*n].names, "%s", name);
+    (*n)++;
+}
+
+static void crash_memory(const PlatCrash *x, const Cpu *c) {
+    static CrashWin wins[64];   // the crash handler runs once (busy flag), so static storage needs no allocation
+    static const char *const gpr_names[16] = PLAT_GPR_NAMES;
+    int n = 0;
+    char name[8];
+    if (x->has_regs)
+        for (int i = 0; i < 16; i++) crash_win_add(wins, &n, 64, gpr_names[i], x->gpr[i]);
+    if (c) {
+        for (int i = 0; i < 31; i++) snprintf(name, sizeof name, "x%d", i), crash_win_add(wins, &n, 64, name, c->x[i]);
+        crash_win_add(wins, &n, 64, "sp", c->sp);
+    }
+    if (!n) return;
+    rt_logf("  memory at the register values (8-byte words from value-16, * the value's word):\n");
+    for (int i = 0; i < n; i++) {
+        rt_logf("  %016llx %-12s", (unsigned long long)wins[i].start, wins[i].names);
+        for (int k = 0; k < 8; k++) rt_logf(" %s%016llx", k == 2 ? "*" : "", (unsigned long long)wins[i].w[k]);
+        rt_log_raw("\n", 1);
+    }
+    // The guest stack above sp: the crashing function's spills and locals, and the callers' saved registers
+    uint64_t s[16];
+    if (c && plat_mem_read(c->sp, s, sizeof s))
+        for (int i = 0; i < 16; i += 4)
+            rt_logf("  guest stack sp+0x%02x: %016llx %016llx %016llx %016llx\n", i * 8, (unsigned long long)s[i],
+                    (unsigned long long)s[i + 1], (unsigned long long)s[i + 2], (unsigned long long)s[i + 3]);
+}
+
+// 1.2.1: a fault right after a compound physics shape was asked for its first child's material (the call returning to
+// main+0xe056d4 reads the result without a check). The shape (vtable main+0x45e1218, built by main+0x7359fc) is in x20
+// there. It returns null when no child slot is both live (bitmap at +0x88) and filled (shape pointer at +0 of the
+// 0x78-byte records at +0x80). Every child is filled when the shape is built, so the list tells children removed later
+// (null shape) from children switched off (clear bit), and the names name the object. Runs only in the crash handler.
+static void crash_compound_shape(const Cpu *c) {
+    if (!c || rt_game_version != 121 || c->x[30] != MOD_MAIN_BASE + 0xe056d4) return;
+    uint64_t shape = c->x[20];
+    if (!readable(shape, 0x1a0) || LD64(shape) != MOD_MAIN_BASE + 0x45e1218) {
+        rt_logf("  compound shape: x20 %#llx is not one\n", (unsigned long long)shape);
+        return;
+    }
+    uint32_t children = LD32(shape + 0x190), records = LD32(shape + 0x78);
+    uint64_t rec = LD64(shape + 0x80);
+    rt_logf("  compound shape %#llx (holder %#llx): %u children, %u records at %#llx, live bits:",
+            (unsigned long long)shape, (unsigned long long)(c->x[21] - 0x38), children, records,
+            (unsigned long long)rec);
+    uint32_t n = children > 0x400 ? 0x400 : children;   // the bitmap holds 0x400 bits
+    for (uint32_t w = 0; w < (n + 31) / 32; w++) rt_logf(" %08x", LD32(shape + 0x88 + 4 * w));
     rt_log_raw("\n", 1);
-    uint64_t f = lifted_function(rip);
-    if (f) rt_logf("  in lifted function f_%llx = %s\n", (unsigned long long)f, ldr_describe(f, d, sizeof d));
+    if (records > 0x400 || !readable(rec, (uint64_t)records * 0x78)) return;
+    for (uint32_t i = 0; i < records; i++) {
+        uint64_t r = rec + (uint64_t)i * 0x78, child = LD64(r), s = LD64(r + 8);
+        char name[33];
+        size_t k = 0;
+        for (; k < 32 && readable(s + k, 1); k++) {
+            name[k] = *(const char *)(uintptr_t)(s + k);
+            if (!name[k]) break;
+        }
+        name[k] = 0;
+        int live = LD32(shape + 0x88 + 4 * (i >> 5)) >> (i & 31) & 1;
+        rt_logf("    child %3u: shape %#llx%s \"%s\"\n", i, (unsigned long long)child, live ? "" : " (off)", name);
+    }
+}
+
+static void crash_handler(const PlatCrash *x) {
+    static volatile int32_t busy;
+    if (plat_xchg32(&busy, 1)) plat_exit(71);
+    char d[160];
+    uintptr_t rip = x->rip;
+    rt_logf("FATAL: %s (%#x) at host %p (", x->what, x->code, (void *)rip);
+    if (x->module && !*x->module) rt_logf("outside every module)");
+    else rt_logf("%s+%#llx)", x->module ? x->module : "totk", (unsigned long long)x->offset);
+    if (x->access >= 0)
+        rt_logf(", %s address %#llx", x->access == 1 ? "writing" : x->access == 8 ? "executing" : "reading",
+                (unsigned long long)x->addr);
+    rt_log_raw("\n", 1);
+    if (x->cxx_type)
+        rt_logf("  C++ type %s%s%s\n", x->cxx_type, x->cxx_what ? ", what(): " : "", x->cxx_what ? x->cxx_what : "");
+    // A driver that runs out of memory faults or throws (std::bad_alloc) instead of returning an error: the commit
+    // tells that apart from a driver bug, as rt_fatal's line does for our own failed allocations.
+    double proc, used, limit;
+    plat_commit_info(&proc, &used, &limit);
+    rt_logf("  memory commit: this process %.0f MB, the system %.0f of %.0f MB\n", proc, used, limit);
+    uintptr_t fstart = 0;
+    uint64_t f = x->module ? 0 : lifted_function_at(rip, &fstart);
+    if (f)
+        rt_logf("  in lifted function f_%llx = %s, host +%#llx into it\n", (unsigned long long)f,
+                ldr_describe(f, d, sizeof d), (unsigned long long)(rip - fstart));
+    if (x->has_regs) {
+        static const char *const gpr_names[16] = PLAT_GPR_NAMES;
+        for (int i = 0; i < 16; i++)
+            rt_logf("  %-3s %016llx%s", gpr_names[i], (unsigned long long)x->gpr[i], i % 4 == 3 ? "\n" : "");
+        crash_code_bytes(rip);
+    }
+    // abort and invalid parameter: where the host code called it; a fault in another module: the driver code and the
+    // host calls that led into it
+    uintptr_t exe = plat_exe_base();
+    for (int i = 0; i < x->nframes; i++) {
+        const char *m = x->frame_module[i];
+        if (m) {
+            rt_logf("  host frame %2d: %s+%#llx\n", i, *m ? m : "outside every module",
+                    (unsigned long long)x->frame_offset[i]);
+            continue;
+        }
+        uint64_t g = lifted_function(x->frames[i]);
+        rt_logf("  host frame %2d: totk+%#llx", i, (unsigned long long)(x->frames[i] - exe));
+        if (g) rt_logf(" in lifted function f_%llx", (unsigned long long)g);
+        rt_log_raw("\n", 1);
+    }
+    if (x->frames_left_out) rt_logf("  (%d frames in other modules left out)\n", x->frames_left_out);
     Cpu *c = kern_cpu();
     if (c) {
         for (int i = 0; i < 31; i++)
             rt_logf("  x%-2d %016llx%s", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "");
-        rt_logf("  sp  %016llx\n  pc  %016llx  lr %s\n", (unsigned long long)c->sp, (unsigned long long)c->pc,
-                ldr_describe(c->x[30], d, sizeof d));
+        // pc: the guest code running, or the host function a guest call entered (its name tells the host call apart)
+        rt_logf("  sp  %016llx\n  pc  %016llx", (unsigned long long)c->sp, (unsigned long long)c->pc);
+        if (hostfn_name(c->pc)) rt_logf(" (%s)", ldr_describe(c->pc, d, sizeof d));
+        rt_logf("  lr %s\n", ldr_describe(c->x[30], d, sizeof d));
         uint64_t fp = c->x[29];
         for (int n = 0; n < 32 && fp && !(fp & 7) && readable(fp, 16); n++) {
             uint64_t next = LD64(fp), lr = LD64(fp + 8);
@@ -283,29 +397,40 @@ static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *ep) {
     } else {
         rt_logf("  not on a guest thread\n");
     }
+    crash_memory(x, c);
+    crash_compound_shape(c);
+    fs_crash_report();   // a mod's file that did not open or load often comes before the crash it causes
+    kern_free_cores_note();
     fflush(stderr);
-    ExitProcess(71);
+    lw_fatal(NULL);   // a crash before the game window: the loading window shows it until the player closes it
+    plat_exit(71);
 }
 
 // ---- self-test: layout, dispatch table, host-function registry, without game files
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL: " __VA_ARGS__); putchar('\n'); } } while (0)
 
-static double now_s(void) {
-    LARGE_INTEGER t, f;
-    QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    return (double)t.QuadPart / (double)f.QuadPart;
-}
+static double now_s(void) { return (double)plat_now_ns() / 1e9; }
 
 static volatile int host_probe_hits;
 static void host_probe(Cpu *c) { host_probe_hits++; c->x[0] = 42; }
 
+// The instruction set build_game.py --cpu compiled for: v3 (AVX2/FMA/BMI2, the default) or v2 (SSE4.2/POPCNT).
+#ifndef RT_CPU_LEVEL
+#define RT_CPU_LEVEL 3
+#endif
+
 static void check_cpu(void) {
     __builtin_cpu_init();
+#if RT_CPU_LEVEL >= 3
     int ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
     printf("cpu: x86-64-v3 (AVX2, FMA, BMI2) %s\n", ok ? "present" : "MISSING");
     CHECK(ok, "the lifted code is built for x86-64-v3");
+#else
+    int ok = __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt");
+    printf("cpu: x86-64-v2 (SSE4.2, POPCNT) %s\n", ok ? "present" : "MISSING");
+    CHECK(ok, "the lifted code is built for x86-64-v2");
+#endif
 }
 
 // Layout: ascending, no overlap, below 2^39, and inside the window mem_init reserved.
@@ -323,9 +448,8 @@ static void check_layout(void) {
             CHECK(lay[i].base > lay[i - 1].base, "%s base is not above %s", lay[i].name, lay[i - 1].name);
             CHECK(lay[i - 1].base + lay[i - 1].size <= lay[i].base, "%s overlaps %s", lay[i - 1].name, lay[i].name);
         }
-        MEMORY_BASIC_INFORMATION mbi;
-        int ours = VirtualQuery((void *)(uintptr_t)lay[i].base, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE &&
-                   (uint64_t)(uintptr_t)mbi.AllocationBase <= lay[i].base;
+        uint64_t end;
+        int ours = plat_mem_state(lay[i].base, lay[i].base + 1, &end) == PLAT_MEM_RESERVED;
         CHECK(ours, "%s is not inside the reserved module window", lay[i].name);
     }
     const RtGuestLayout *g = mem_layout();
@@ -419,7 +543,9 @@ static void check_memory(void) {
     CHECK(q.state == 0 && q.base == g->alias.base && q.size == g->alias.size, "QueryMemory on the free alias region");
     CHECK(mem_map_physical(a, 0x1000) == 0 && LD64(a + 0x10) == 0 && mem_unmap_physical(a, 0x1000) == 0,
           "remapped physical memory is not zeroed");
-    CHECK(mem_map_physical(a, 0x100000000ull) == 0x10801, "MapPhysicalMemory beyond the pool is not LimitReached");
+    // past the pool whatever its size (TOTK_APP_POOL, TOTK_TEX_HEAP_EXTRA_MB): 4 GiB fits a grown one
+    CHECK(mem_map_physical(a, (g->pool + 0x100000) & ~0xfffffull) == 0x10801,
+          "MapPhysicalMemory beyond the pool is not LimitReached");
     mem_query(RT_HOSTFN_BASE + 0x40, &q);
     CHECK(q.state == 0x10 && q.base == RT_HOSTFN_BASE, "QueryMemory on the host-function window");
     mem_query(g->alias.base + g->alias.size + 0x1000, &q);
@@ -445,14 +571,15 @@ static int selftest(void) {
            (double)s.table_bytes / (1 << 20), dt * 1e3);
     check_modules(mods, n);
     CHECK(s.functions > 0, "no functions linked");
-    Cpu *c = _aligned_malloc(sizeof(Cpu), 64);
+    Cpu *c = plat_aligned_alloc(sizeof(Cpu), 64);
     memset(c, 0, sizeof *c);
+    rt_fpcr_threshold(c);
     uint64_t r = rt_call(c, probe, 1, (uint64_t)7);
     CHECK(rt_dispatch_lookup(probe) && r == 42 && host_probe_hits == 1 && c->x[30] == 0,
           "a registered host function does not dispatch through rt_call");
     CHECK(!rt_dispatch_lookup(probe + 16), "an unregistered host-function address dispatches");
     CHECK(rt_dispatch_lookup(RT_RET_HOST), "the rt_call return sentinel is not registered");
-    _aligned_free(c);
+    plat_aligned_free(c);
     bench(mods, n);
 
     void *k1 = mem_kernel_alloc(0x200, 16), *k2 = mem_kernel_alloc(0x2000, 0x1000);
@@ -462,69 +589,99 @@ static int selftest(void) {
     CHECK(mem_kernel_alloc(0x200, 16) == k1, "a freed kernel-region block is not reused");
     check_memory();
 
-    PROCESS_MEMORY_COUNTERS pmc = {.cb = sizeof pmc};
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
-        printf("process: peak working set %.1f MiB\n", (double)pmc.PeakWorkingSetSize / (1 << 20));
+    float used, total, proc;
+    plat_mem_info(&used, &total, &proc);
+    if (proc >= 0) printf("process: working set %.0f MiB\n", proc);
     printf("selftest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }
 
+// --probe-crash-call and --probe-crash-null crash on purpose, to check the report of a fault outside this executable.
+// call: strlen in the C runtime library (ucrtbase.dll, libc.so.6) reads address 8, the way a driver faults inside a
+// call the host made; the report names the library and the host frames that called it. null: a call through a null
+// function pointer, which leaves rip at 0, outside every module. Both end with exit code 71 and a FATAL line in the
+// log.
+static size_t (*volatile probe_strlen)(const char *) = strlen;
+static void (*volatile probe_null)(void);
+
+static int probe_crash(int null) {
+    if (null) probe_null();
+    else printf("%zu\n", probe_strlen((const char *)(uintptr_t)8));
+    printf("probe-crash: still running, the crash did not happen\n");
+    return 1;
+}
+
 static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
-                    "--probe-cfg | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
+                    "--probe-cfg | --probe-dpi | --probe-mods | --probe-playtime | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
-                    "--probe-vkexec | --probe-astc | --probe-movie | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--probe-vkexec | --probe-astc | --probe-movie | --probe-crash-call | --probe-crash-null | --probe-discord | "
+                    "--prepare-shaders | --warm-shaders | --boot | --plugin-init DIR | --seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
 
 // Paths for a copied folder (tools/package_build.py). Per path: TOTK_EXEFS, TOTK_ROMFS, TOTK_PROFILE_DIR, else the
-// folder next to totk.exe (exefs, romfs, profile) if it exists, else the path baked in at build time. A relative
-// value is relative to totk.exe's folder.
-static char pp_exefs[MAX_PATH * 2], pp_romfs[MAX_PATH * 2], pp_profile[MAX_PATH * 2];
+// folder next to totk.exe (exefs with main.npdm, romfs with romfs.bin, any profile folder) if it is there, else the
+// path baked in at build time. A relative value is relative to totk.exe's folder.
+static char pp_exefs[PLAT_PATH_MAX * 2], pp_romfs[PLAT_PATH_MAX * 2], pp_profile[PLAT_PATH_MAX * 2];
 
 static const char *portable_path(const char *dir, const char *var, const char *sub, const char *must, char *out, size_t cap,
                                  const char *fallback) {
     const char *e = cfg_get(var);
     if (e && *e) {
-        int abs_path = e[0] == '\\' || e[0] == '/' || (e[0] && e[1] == ':');
+        int abs_path = e[0] == '\\' || e[0] == '/' || e[1] == ':';
         if (abs_path) snprintf(out, cap, "%s", e);
         else snprintf(out, cap, "%s/%s", dir, e);
         return out;
     }
-    char probe[MAX_PATH * 3];
+    char probe[PLAT_PATH_MAX * 3];
     snprintf(out, cap, "%s/%s", dir, sub);
+    if (!must) return plat_dir_exists(out) ? out : fallback;   // the folder itself is the sign
     snprintf(probe, sizeof probe, "%s/%s", out, must);
     return plat_file_exists(probe) ? out : fallback;
 }
 
 static void portable_paths(RtConfig *c) {
-    char exe[MAX_PATH * 2];
-    if (!plat_exe_path(exe, sizeof exe)) return;
-    char *cut = strrchr(exe, '/');
-    char *cut2 = strrchr(exe, '\\');
-    if (cut2 > cut) cut = cut2;
+    char exe[PLAT_PATH_MAX * 2];
+    int n = plat_exe_path(exe, sizeof exe);
+    char *cut = n && n < sizeof exe ? plat_last_sep(exe) : NULL;
     if (!cut) return;
     *cut = 0;
-    const char sep = '/';
-    char sub_exefs[MAX_PATH * 2], sub_romfs[MAX_PATH * 2], sub_profile[MAX_PATH * 2];
-    snprintf(sub_exefs, sizeof sub_exefs, "%s%cexefs", exe, sep);
-    snprintf(sub_romfs, sizeof sub_romfs, "%s%cromfs", exe, sep);
-    snprintf(sub_profile, sizeof sub_profile, "%s%cprofile", exe, sep);
     c->exefs = portable_path(exe, "TOTK_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
     c->romfs = portable_path(exe, "TOTK_ROMFS", "romfs", "romfs.bin", pp_romfs, sizeof pp_romfs, c->romfs);
-    c->profile = portable_path(exe, "TOTK_PROFILE_DIR", "profile", ".", pp_profile, sizeof pp_profile, c->profile);
+    c->profile = portable_path(exe, "TOTK_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 
 int main(int argc, char **argv) {
     mem_init();   // first: claim the guest address space before anything else can land there; reads totk.ini
+    // The build that wrote the log, at its top: an attached log from another install or version shows at a glance.
+    rt_log("version: Kingdom Recomp %s, game %d.%d.%d", rt_port_version, rt_game_version / 100, rt_game_version / 10 % 10,
+           rt_game_version % 10);
+    // A restart from the settings menu (gfx_present.c gfx_window_closed) starts this process while the one it replaces
+    // is still exiting: its log, RomFS and saves are free once it is gone.
+    if (plat_restart_wait(30000) < 0) rt_log("restart: the previous process still runs after 30 s; starting anyway");
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    AddVectoredExceptionHandler(0, crash_handler);
+    plat_crash_hook(crash_handler);
     parse_trace();
     prof_start();
     // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
     // costs a full tick. TOTK_TIMER_1MS=0 keeps the default for comparison.
-    if (cfg_bool("TOTK_TIMER_1MS")) timeBeginPeriod(1);
+    if (cfg_bool("TOTK_TIMER_1MS")) plat_timer_1ms();
+    int power = plat_power_full();
+    if (power >= 0)
+        rt_log("power: %s", power ? "OS power throttling off (EcoQoS, timer resolution in the background)"
+                                  : "OS power throttling: the opt-out was refused");
+    // Hybrid CPUs: the threads every frame goes through prefer the P-cores (perf_core_thread). TOTK_PCORE=0: off.
+    if (rt_knob("PCORE", "1")) {
+        char why[160];
+        int n = plat_perf_core_setup(why, sizeof why);
+        if (n) rt_log("power: %s; the game's main and render threads and the vk replay, recorder and present threads "
+                      "prefer the %d P-core ones (TOTK_PCORE=0 turns it off)", why, n);
+        else rt_log("power: %s: no P-core preference", why);
+    } else {
+        rt_log("power: TOTK_PCORE=0: no P-core preference");
+    }
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
                      .gpu = cfg_get("TOTK_GPU")};
     portable_paths(&cfg);   // command-line paths below still win
@@ -548,6 +705,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--shot")) {
             if (++i == argc) return usage(argv[0]);
             cfg.shot = argv[i];
+        } else if (!mode && !strcmp(argv[i], "--plugin-init")) {   // the plugin service run (plugin_init.c)
+            if (++i == argc) return usage(argv[0]);
+            mode = argv[i - 1];
+            cfg.plugin_init = argv[i];
         } else if (!mode && !strncmp(argv[i], "--", 2)) {
             mode = argv[i];
         } else {
@@ -556,15 +717,29 @@ int main(int argc, char **argv) {
     }
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
+    if (!mode) {   // the loading window (loadwin.c), with the lines logged so far
+        size_t early_n = g_log_early_n < sizeof g_log_early ? g_log_early_n : sizeof g_log_early;
+        lw_start(g_log_early, early_n);
+    }
     log_open(!mode);
     if (!mode) {
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
+        discord_init();   // the Rich Presence thread (discord_rpc.c); it reads totk.ini itself and idles while off
+        playtime_init();  // the play time thread (playtime.c): the Game tab's play time across runs
         rt_boot();
         return 0;
     }
     if (!strcmp(mode, "--selftest")) return selftest();
     if (!strcmp(mode, "--probe-loader")) return probe_loader();
+    if (!strcmp(mode, "--probe-crash-call")) return probe_crash(0);
+    if (!strcmp(mode, "--probe-crash-null")) return probe_crash(1);
     if (!strcmp(mode, "--probe-cfg")) return probe_cfg();
+#ifdef _WIN32
+    if (!strcmp(mode, "--probe-dpi")) return probe_dpi();   // the Win32 DPI awareness of totk.manifest
+#endif
+    if (!strcmp(mode, "--probe-mods")) return probe_mods();
+    if (!strcmp(mode, "--probe-discord")) return probe_discord();
+    if (!strcmp(mode, "--probe-playtime")) return probe_playtime();
     if (!strcmp(mode, "--probe-kernel")) return probe_kernel();
     if (!strcmp(mode, "--probe-ipc")) return probe_ipc();
     if (!strcmp(mode, "--probe-services")) return probe_services();
@@ -582,5 +757,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--prepare-shaders")) return vk_pipeline_prepare_shaders();
     if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_shaders();
     if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
+    if (!strcmp(mode, "--plugin-init")) { rt_boot_plugin_init(); return 0; }
     return usage(argv[0]);
 }

@@ -5,8 +5,7 @@ gui.py draws; everything it decides lives here so tests/installer_gui_test.py ru
     Catalog      text of an id in the window language (installer/text/<lang>.json), English when that lacks it
     Form         what the player entered; command() and problems() build and check the CLI call
     Model        folds the CLI's JSON events (events.py) into step states, progress, space, errors and the result
-    Process      runs `python -m installer ...`, cancels it (Ctrl+Break on Windows, SIGTERM elsewhere) and feeds
-                 lines to a queue
+    Process      runs `python -m installer ...`, cancels it with Ctrl+Break and feeds lines to a queue
 """
 import ctypes
 import json
@@ -22,32 +21,30 @@ from pathlib import Path
 
 from . import ini
 from . import state as statefile
-from .events import for_platform, render
+from .events import render
 
 TEXT = Path(__file__).resolve().parent / 'text'
-UI_LANGUAGES = ('en', 'ru', 'pt')
-STEP_ORDER = ('check', 'extract', 'lift', 'compile', 'dlss', 'prepare', 'cleanup')
+UI_LANGUAGES = ('en', 'ru', 'pt-BR', 'zh-Hans', 'de', 'fr', 'es', 'it', 'nl', 'ja', 'ko', 'vi')
+# what the language switch in the window's corner shows for each
+UI_LANGUAGE_LABELS = {'en': 'English', 'ru': 'Русский', 'pt-BR': 'Português (Brasil)', 'zh-Hans': '简体中文',
+                      'de': 'Deutsch', 'fr': 'Français', 'es': 'Español', 'it': 'Italiano', 'nl': 'Nederlands',
+                      'ja': '日本語', 'ko': '한국어', 'vi': 'Tiếng Việt'}
+STEP_ORDER = ('check', 'kit', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts', 'shapes', 'dlss',
+              'fsr', 'cleanup')
 # message parameter -> catalog id prefix of the names that replace its raw values
 PARAM_NAMES = {'lang': 'lang.', 'known': 'lang.', 'step': 'step.', 'input': 'param.input.'}
-LANG_RU = 0x19   # primary language id of Russian in a Windows LANGID
-LANG_PT = 0x16   # primary language id of Portuguese in a Windows LANGID
-
-
-def ui_lang_from_locale(locale):
-    """Map a BCP-47-ish locale string to an installer UI language code."""
-    if not locale:
-        return 'en'
-    low = locale.lower().replace('_', '-')
-    if low.startswith('ru'):
-        return 'ru'
-    if low.startswith('pt'):
-        return 'pt'
-    return 'en'
+LANG_PT_BR = 0x0416   # Portuguese (Brazil), the whole LANGID: Portugal's Portuguese stays English
+# primary language id in a Windows LANGID -> window language, for the languages whose every region gets the same text.
+# Every Chinese gets Simplified Chinese: the setup has no Traditional Chinese text, as the in-game menu has none.
+PRIMARY_LANGS = {0x04: 'zh-Hans', 0x19: 'ru', 0x07: 'de', 0x0c: 'fr', 0x0a: 'es', 0x10: 'it', 0x13: 'nl', 0x11: 'ja',
+                 0x12: 'ko', 0x2a: 'vi'}
+# window language -> the game language the form starts with (default_game_language)
+GAME_LANGUAGE_FOR_UI = {'ru': 'ru', 'de': 'de', 'fr': 'fr', 'es': 'es', 'it': 'it', 'nl': 'nl', 'ja': 'ja'}
 
 
 def load_texts(lang):
     path = TEXT / f'{lang}.json'
-    return for_platform(json.loads(path.read_text(encoding='utf-8'))) if path.is_file() else {}
+    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
 
 
 class Catalog:
@@ -90,29 +87,44 @@ def flat(value):
 
 
 def windows_ui_language():
-    """'ru' or 'pt' when the system UI language matches; else 'en'. On Windows uses GetUserDefaultUILanguage;
-    elsewhere LC_ALL, LC_MESSAGES or LANG."""
+    """The window language for the display language: the Windows one (ui_language_for_langid); elsewhere LC_ALL,
+    LC_MESSAGES or LANG (ui_language_for_locale)."""
     if os.name != 'nt':
-        locale = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
-        return ui_lang_from_locale(locale)
+        return ui_language_for_locale(os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES')
+                                      or os.environ.get('LANG') or '')
     try:
         langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
     except (AttributeError, OSError):
         return 'en'
-    prim = langid & 0x3ff
-    if prim == LANG_RU:
-        return 'ru'
-    if prim == LANG_PT:
-        return 'pt'
-    return 'en'
+    return ui_language_for_langid(langid)
+
+
+def ui_language_for_locale(loc):
+    """The window language for a POSIX locale such as 'de_AT.UTF-8': its language, Brazilian Portuguese only for
+    pt_BR, Simplified Chinese for every Chinese, else English."""
+    loc = loc.lower().replace('-', '_')
+    if loc.startswith('pt_br'):
+        return 'pt-BR'
+    lang = loc.split('_')[0].split('.')[0]
+    if lang == 'zh':
+        return 'zh-Hans'
+    return lang if lang in PRIMARY_LANGS.values() else 'en'
+
+
+def ui_language_for_langid(langid):
+    """The window language for a Windows LANGID: by its primary language (PRIMARY_LANGS), Brazilian Portuguese only
+    for pt-BR (Portugal's stays English), else 'en'."""
+    if langid == LANG_PT_BR:
+        return 'pt-BR'
+    return PRIMARY_LANGS.get(langid & 0x3ff, 'en')
 
 
 def default_game_language(ui):
-    if ui == 'ru':
-        return 'ru'
-    if ui == 'pt':
-        return 'pt-BR'
-    return 'en-US'
+    """The game language the form starts with: the window's own when the game has it. A Chinese or Korean window
+    still starts with English: that game text needs the Switch shared fonts (ini.NEED_SHARED_FONTS), which the setup
+    extracts only from a firmware folder, and the game stops when they are missing; the player can still pick it.
+    The game has no Brazilian Portuguese, so that window starts with English too."""
+    return GAME_LANGUAGE_FOR_UI.get(ui, 'en-US')
 
 
 def gib(n):
@@ -130,13 +142,24 @@ def amount(cat, done, total, unit):
 
 # ---- the form ----------------------------------------------------------------------------------------------------
 
+def fsr_default(adapters):
+    """Whether the window ticks Download AMD FSR at start: only with an AMD display adapter among adapters (their
+    names, screens.windows_adapter_names). The step downloads on any GPU when ticked (steps.Fsr); on other GPUs, and
+    when no adapter could be listed, the box starts unticked, so a player without an AMD GPU never downloads AMD's
+    libraries (about 36 MB) without choosing to."""
+    return any('AMD' in a.upper() or 'RADEON' in a.upper() for a in adapters)
+
+
 @dataclass
 class Form:
     base: str = ''
     update: str = ''
     keys: str = ''
+    firmware: str = ''
     lang: str = ''
     dest: str = ''
+    dlss: bool = False
+    fsr: bool = False
 
     def installed_state(self):
         """The recorded state of the install folder (totk-install.json), or None. Never raises."""
@@ -174,20 +197,26 @@ class Form:
                 value = getattr(self, name).strip()
                 if value and not Path(value).is_file():
                     found.append(f'ui.missing_{name}')
+        if self.firmware.strip() and not Path(self.firmware.strip()).is_dir():
+            found.append('ui.missing_firmware')
         return found
 
-    def command(self, python, root=None, temp=None, verify=False):
+    def command(self, python, root=None, temp=None, verify_hashes=False):
         cmd = [str(python), '-m', 'installer']
         for flag, value in (('--base', self.base), ('--update', self.update), ('--keys', self.keys),
-                            ('--lang', self.lang), ('--dest', self.dest)):
+                            ('--firmware', self.firmware), ('--lang', self.lang), ('--dest', self.dest)):
             if value.strip():
                 cmd += [flag, value.strip()]
         if root:
             cmd += ['--root', str(root)]
         if temp:
             cmd += ['--temp', str(temp)]
-        if verify:
+        if verify_hashes:
             cmd.append('--verify')
+        if self.dlss:
+            cmd.append('--dlss')
+        if self.fsr:
+            cmd.append('--fsr')
         return cmd
 
 
@@ -347,7 +376,14 @@ else:
 
 def send_break(proc, python=None):
     """Ctrl+Break to the process group of proc (started with CREATE_NEW_PROCESS_GROUP). The window itself may have no
-    console (pythonw), so a short helper process attaches to the child's console and sends it."""
+    console (pythonw), so a short helper process attaches to the child's console and sends it. Elsewhere SIGTERM to
+    proc's session (Process starts it in one of its own), which installer/cli.py handles as Ctrl+Break."""
+    if os.name != 'nt':
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            return True
+        except OSError:
+            return False
     helper = [str(python or sys.executable), '-c', _BREAK, str(proc.pid)]
     flags = CREATE_NO_WINDOW if os.name == 'nt' else 0
     r = subprocess.run(helper, creationflags=flags, capture_output=True)
@@ -368,7 +404,7 @@ class Process:
             flags = (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW) if creationflags is None else creationflags
             group = {'creationflags': flags}
         else:
-            group = {'start_new_session': True}   # its own process group, which cancel() signals
+            group = {'start_new_session': True}
         self.proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, **group)
         self.cancelled_at = None
@@ -383,14 +419,7 @@ class Process:
     def cancel(self):
         if self.cancelled_at is None and self.proc.poll() is None:
             self.cancelled_at = time.monotonic()
-            if os.name == 'nt':
-                send_break(self.proc, self.helper_python)
-            else:
-                # SIGTERM to the group: the CLI records the cancel (installer/cli.py), its tools end with it.
-                try:
-                    os.killpg(self.proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            send_break(self.proc, self.helper_python)
 
     def poll(self):
         code = self.proc.poll()

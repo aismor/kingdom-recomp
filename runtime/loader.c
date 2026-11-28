@@ -6,13 +6,13 @@
 //
 // The lifted C was generated from the unrelocated words of .text and .rodata and embeds absolute guest addresses, so
 // each module must sit at its layout base and relocations may only write the data segment.
-#include "os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "host.h"
 #include "layout.h"
+#include "platform/platform.h"
 
 // hostfn.c, for the loader only.
 uint64_t hostfn_register_observer(const char *name, GuestFn fn, uint64_t original);
@@ -47,15 +47,17 @@ typedef struct {
     uint64_t *plt_slot, *plt_stub, nplt;   // PLT stubs sorted by GOT slot (ldr_plt_stub), built on first use
     // statistics
     uint64_t kinds[K_COUNT], sym_import, sym_own;
-    uint32_t imports, import_to[MOD_COUNT], weak_unresolved, strong_unresolved;
+    uint32_t imports, import_to[RT_MAX_MODULES], weak_unresolved, strong_unresolved;
     uint32_t init_off;
+    char label[96];                     // what logs and crash reports call it (plugin_label)
 } Mod;
 
-static Mod mods[MOD_COUNT];
+static Mod mods[RT_MAX_MODULES];
+GuestFn ldr_plugin_import;
 static int nmods;
 static uint64_t identity_refs, stubs;
 static int *ovr_used, *obs_used;   // per linked table entry, plus probe overrides counted separately
-static SRWLOCK plt_lock = SRWLOCK_INIT;
+static PlatMutex plt_lock = PLAT_MUTEX_INIT;
 
 int ldr_count(void) { return nmods; }
 const RtLoaded *ldr_module(int i) { return i >= 0 && i < nmods ? &mods[i].pub : NULL; }
@@ -64,26 +66,59 @@ static uint32_t rd32(uint64_t a) { return LD32(a); }
 
 // ---- files
 static uint8_t *read_file(const char *path, size_t *len) {
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size;
-    uint8_t *p = NULL;
-    if (GetFileSizeEx(h, &size) && size.QuadPart < (1ll << 31)) {
-        p = malloc(size.QuadPart ? (size_t)size.QuadPart : 1);
-        DWORD got = 0;
-        if (p && ReadFile(h, p, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart) {
-            *len = (size_t)size.QuadPart;
-        } else {
-            free(p);
-            p = NULL;
-        }
-    }
-    CloseHandle(h);
+    uint64_t size = 0;
+    uint8_t *p = plat_file_read(path, &size);
+    if (p) *len = (size_t)size;
     return p;
 }
 
 static void hex32(const uint8_t d[32], char out[65]) {
     for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
+}
+
+static uint8_t *read_path_verified(const char *path, const char *want, size_t *len, const char *hint) {
+    uint8_t *p = read_file(path, len);
+    if (!p) rt_fatal("loader: cannot read %s (%s)", path, hint);
+    uint8_t d[32];
+    char hex[65];
+    rt_sha256(p, *len, d);
+    hex32(d, hex);
+    if (strcmp(hex, want)) rt_fatal("loader: %s has SHA-256 %s, expected %s", path, hex, want);
+    return p;
+}
+
+// Mod plugins of the layout whose file is gone (their mod was removed): a rebuild without them is due (cheats.c
+// rebuild_if_needed), keyed by their paths.
+static int plugins_gone;
+static uint32_t plugins_gone_key = 0x811C9DC5u;
+
+int ldr_plugins_gone(uint32_t *key) {
+    if (plugins_gone) *key = (*key ^ plugins_gone_key) * 0x01000193u;
+    return plugins_gone;
+}
+
+// 1 when the plugin file of lay is the one the build lifted; logged when not.
+static int plugin_file_ok(const RtLayoutEntry *lay) {
+    size_t len;
+    uint8_t *p = read_file(lay->file, &len);
+    if (!p) {
+        rt_log("loader: %s: cannot read %s; the plugin is left out", lay->name, lay->file);
+        if (!plat_file_exists(lay->file)) {
+            plugins_gone++;
+            for (const char *c = lay->file; *c; c++) plugins_gone_key = (plugins_gone_key ^ (uint8_t)*c) * 0x01000193u;
+        }
+        return 0;
+    }
+    uint8_t d[32];
+    char hex[65];
+    rt_sha256(p, len, d);
+    free(p);
+    hex32(d, hex);
+    if (strcmp(hex, lay->sha256)) {
+        rt_log("loader: %s: %s changed since the build lifted it; the plugin is left out", lay->name, lay->file);
+        return 0;
+    }
+    return 1;
 }
 
 uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len) {
@@ -93,14 +128,7 @@ uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len) {
     if (!want) rt_fatal("loader: no expected SHA-256 for %s in modules.c", file);
     char path[1024];
     snprintf(path, sizeof path, "%s/%s", dir, file);
-    uint8_t *p = read_file(path, len);
-    if (!p) rt_fatal("loader: cannot read %s (extract the game first: tools/extract.py)", path);
-    uint8_t d[32];
-    char hex[65];
-    rt_sha256(p, *len, d);
-    hex32(d, hex);
-    if (strcmp(hex, want)) rt_fatal("loader: %s has SHA-256 %s, expected %s", path, hex, want);
-    return p;
+    return read_path_verified(path, want, len, "extract the game first: tools/extract.py");
 }
 
 // ---- NSO
@@ -151,6 +179,32 @@ static void nso_segment(const uint8_t *raw, const Seg *s, uint8_t *dst, const ch
     } else if (lz4_decompress(raw + s->file_off, s->csize, dst, s->size) != s->size) {
         rt_fatal("loader: %s segment %d: LZ4 data is corrupt", name, i);
     }
+}
+
+// The plugin service run's stand-in for rtld (plugin_init.c): an ExeFS NSO's image, read and checked like a module but
+// neither relocated, linked nor sealed. Nothing runs it; exlaunch only reads it while it walks the address space.
+uint64_t ldr_nso_size(const char *dir, const char *file) {
+    size_t len;
+    uint8_t *raw = ldr_read_verified(dir, file, &len);
+    Seg seg[3];
+    uint64_t size = nso_segments(raw, len, file, seg);
+    free(raw);
+    return size;
+}
+
+void ldr_map_image(const char *dir, const char *file, uint64_t base, uint64_t *text_end, uint64_t *data_off) {
+    size_t len;
+    uint8_t *raw = ldr_read_verified(dir, file, &len);
+    Seg seg[3];
+    uint64_t size = nso_segments(raw, len, file, seg);
+    if (!plat_mem_commit(base, size)) rt_fatal("loader: cannot commit %s at %#llx", file, (unsigned long long)base);
+    for (int i = 0; i < 3; i++) {
+        if ((uint64_t)seg[i].mem_off + seg[i].size > size) rt_fatal("loader: %s segment %d exceeds the image", file, i);
+        nso_segment(raw, &seg[i], (uint8_t *)(uintptr_t)(base + seg[i].mem_off), file, i);
+    }
+    free(raw);
+    *text_end = seg[0].mem_off + seg[0].size;
+    *data_off = seg[2].mem_off;
 }
 
 // ---- symbols
@@ -285,15 +339,34 @@ static uint64_t decode_ctor_flag(const Mod *m) {
     return 0;
 }
 
+// The name logs and crash reports give a module: a game module's own name, a mod plugin's name with the mod folder it
+// came from, "plugin4 (Zonai Fieldworks)". The layout names a plugin's file as <mods>/<mod>/exefs/<file>
+// (recomp/layout.py), so the mod is the folder two levels above the file. A player reads the mod's name; plugin<N>
+// alone says nothing, and the numbers change with the set of mods.
+static void plugin_label(Mod *m, const RtLayoutEntry *lay) {
+    snprintf(m->label, sizeof m->label, "%s", lay->name);
+    if (!lay->file) return;
+    const char *sep[3];   // the last three separators: before the file, before exefs, before the mod folder
+    int n = 0;
+    for (const char *p = lay->file + strlen(lay->file); p > lay->file && n < 3; p--)
+        if (p[-1] == '/' || p[-1] == '\\') sep[n++] = p - 1;
+    if (n < 3 || sep[1] - sep[2] < 2) return;
+    snprintf(m->label, sizeof m->label, "%s (%.*s)", lay->name, (int)(sep[1] - sep[2] - 1), sep[2] + 1);
+}
+
+// A plugin (lay->file set) comes from its mod folder, checked against the hash the build took when it lifted it.
 static void load_module(Mod *m, const char *dir, const RtLayoutEntry *lay) {
     size_t len;
-    uint8_t *raw = ldr_read_verified(dir, lay->name, &len);
+    uint8_t *raw = lay->file ? read_path_verified(lay->file, lay->sha256, &len, "the mod's code module the build "
+                                                  "lifted; rebuild after changing mods")
+                             : ldr_read_verified(dir, lay->name, &len);
     Seg seg[3];
     uint64_t size = nso_segments(raw, len, lay->name, seg);
     if (size != lay->size)
         rt_fatal("loader: %s image is %#llx bytes, layout.h says %#llx: generated C and game files differ", lay->name,
                  (unsigned long long)size, (unsigned long long)lay->size);
-    mem_commit(lay->base, size, lay->name);
+    if (!plat_mem_commit(lay->base, size))
+        rt_fatal("loader: cannot commit %s at %#llx", lay->name, (unsigned long long)lay->base);
     for (int i = 0; i < 3; i++) {
         if ((uint64_t)seg[i].mem_off + seg[i].size > size) rt_fatal("loader: %s segment %d exceeds the image", lay->name, i);
         nso_segment(raw, &seg[i], (uint8_t *)(uintptr_t)(lay->base + seg[i].mem_off), lay->name, i);
@@ -302,6 +375,8 @@ static void load_module(Mod *m, const char *dir, const RtLayoutEntry *lay) {
     }
     free(raw);
     m->pub.name = lay->name;
+    m->pub.plugin = lay->file != NULL;
+    plugin_label(m, lay);
     m->pub.base = lay->base;
     m->pub.size = size;
     m->pub.text_end = seg[0].mem_off + seg[0].size;
@@ -339,7 +414,17 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
     uint64_t guest = sym_defined(m, si) ? m->pub.base + m->syms[si].value : find_symbol(name, NULL);
     GuestFn f;
     Res r;
-    if (jump && (f = hostfn_observer(name))) {
+    // A plugin's calls out of its own code are counted by name (plugin_init.c plugin_import), so the plugin check can
+    // judge what its init reached. A JUMP_SLOT whose symbol the plugin defines itself is no call out: a plugin built
+    // with default visibility calls its own exported functions through its PLT, such as the std::vector<const char*>
+    // constructor of Challenge Mode's Enemy Health Regeneration (exefs subsdk8), and it binds to that definition as
+    // any other own symbol. A host override of the name still wins and stays counted.
+    int own_code = sym_defined(m, si) && !hostfn_override(name);
+    if (jump && m->pub.plugin && ldr_plugin_import && !own_code) {
+        uint64_t to = (f = hostfn_override(name)) ? hostfn_register(name, f) : guest;
+        if (!to) to = hostfn_register(name, unresolved_stub);
+        r = (Res){hostfn_register_observer(name, ldr_plugin_import, to), RES_OBSERVER};
+    } else if (jump && (f = hostfn_observer(name))) {
         r = (Res){hostfn_register_observer(name, f, guest), RES_OBSERVER};
         mark_used(1, name);
     } else if ((f = hostfn_override(name))) {
@@ -448,17 +533,22 @@ static void verify_identity(void) {
 
 // .text and .rodata read-only: guest code never executes from guest memory, and nothing may write them.
 static void seal(Mod *m) {
-    DWORD old;
-    if (!VirtualProtect((void *)(uintptr_t)m->pub.base, m->pub.data_off, PAGE_READONLY, &old))
-        rt_fatal("loader: cannot seal %s (error %lu)", m->pub.name, GetLastError());
+    if (!plat_mem_protect(m->pub.base, m->pub.data_off, PLAT_PROT_READ))
+        rt_fatal("loader: cannot seal %s", m->pub.name);
 }
 
 void ldr_load(const char *exefs_dir) {
     if (nmods) rt_fatal("ldr_load called twice");
     if (!mem_layout()->pool) rt_fatal("ldr_load before mem_init");
-    if (rt_layout_count > MOD_COUNT) rt_fatal("loader: %d modules in the layout", rt_layout_count);
-    for (int i = 0; i < rt_layout_count; i++) load_module(&mods[i], exefs_dir, &rt_layout[i]);
-    nmods = rt_layout_count;
+    if (rt_layout_count > RT_MAX_MODULES) rt_fatal("loader: %d modules in the layout", rt_layout_count);
+    int n = 0;
+    for (int i = 0; i < rt_layout_count; i++) {
+        // A mod plugin's file that is gone or changed since the build is left out at play time: its patch set cannot
+        // run (plugin_init.c plugins_start keeps it off); the plugin service run needs it and stops.
+        if (rt_layout[i].file && !rt_config()->plugin_init && !plugin_file_ok(&rt_layout[i])) continue;
+        load_module(&mods[n++], exefs_dir, &rt_layout[i]);
+    }
+    nmods = n;
     ovr_used = calloc(hostfn_table_size(0) + 1, sizeof(int));
     obs_used = calloc(hostfn_table_size(1) + 1, sizeof(int));
     for (int i = 0; i < nmods; i++) {
@@ -472,7 +562,7 @@ void ldr_load(const char *exefs_dir) {
     for (int i = 0; i < nmods; i++) seal(&mods[i]);
     for (int i = 0; i < nmods; i++) {
         const Mod *m = &mods[i];
-        rt_log("loaded %-8s at %#llx size %#llx: %llu relocations, %u imports", m->pub.name,
+        rt_log("loaded %-8s at %#llx size %#llx: %llu relocations, %u imports", m->label,
                (unsigned long long)m->pub.base, (unsigned long long)m->pub.size,
                (unsigned long long)(m->nrela + m->njmprel + m->relr_count), m->imports);
     }
@@ -504,13 +594,25 @@ const char *ldr_describe(uint64_t a, char *buf, int n) {
     if (lo) {
         const Elf64Sym *s = &m->syms[m->funcs[lo - 1]];
         if (off - s->value < (s->size ? s->size : 0x100000)) {
-            snprintf(buf, n, "%s+%#llx (%s+%#llx)", m->pub.name, (unsigned long long)off, m->strtab + s->name,
+            snprintf(buf, n, "%s+%#llx (%s+%#llx)", m->label, (unsigned long long)off, m->strtab + s->name,
                      (unsigned long long)(off - s->value));
             return buf;
         }
     }
-    snprintf(buf, n, "%s+%#llx", m->pub.name, (unsigned long long)off);
+    snprintf(buf, n, "%s+%#llx", m->label, (unsigned long long)off);
     return buf;
+}
+
+int ldr_plugin_count(void) {
+    int n = 0;
+    for (int i = 0; i < nmods; i++) n += mods[i].pub.plugin;
+    return n;
+}
+
+const char *ldr_label(uint64_t a, int *plugin) {
+    int i = module_of(a);
+    if (plugin) *plugin = i >= 0 && mods[i].pub.plugin;
+    return i >= 0 ? mods[i].label : NULL;
 }
 
 static int by_slot(const void *a, const void *b) {
@@ -545,9 +647,9 @@ uint64_t ldr_plt_stub(const char *module, const char *name) {
     for (int i = 0; i < nmods; i++)
         if (!strcmp(mods[i].pub.name, module)) m = &mods[i];
     if (!m) return 0;
-    AcquireSRWLockExclusive(&plt_lock);
+    plat_mutex_lock(&plt_lock);
     if (!m->plt_slot) find_plt(m);
-    ReleaseSRWLockExclusive(&plt_lock);
+    plat_mutex_unlock(&plt_lock);
     for (uint64_t j = 0; j < m->njmprel; j++) {
         uint32_t si = (uint32_t)(m->jmprel[j].info >> 32);
         if ((uint32_t)m->jmprel[j].info != R_JUMP_SLOT || strcmp(sym_name(m, si), name)) continue;
@@ -564,15 +666,20 @@ uint64_t ldr_plt_stub(const char *module, const char *name) {
 }
 
 // ---- --probe-loader
-// Expected values, measured on the 1.2.1 and 1.4.3 modules; the 1.4.3 relocation totals match the ones
-// MacNativeGames' port notes give for that version.
+// Expected values, measured on the 1.1.0, 1.2.1 and 1.4.3 modules; the 1.4.3 relocation totals match the ones
+// MacNativeGames' port notes give for that version. 1.1.0 shares subsdk0 and sdk with 1.2.1 down to every count.
 typedef struct {
     const char *name;
     uint64_t kinds[K_COUNT], total, sym_import, sym_own;
-    uint32_t imports, to[MOD_COUNT], weak, init_off, init_array;
+    uint32_t imports, to[RT_MAX_MODULES], weak, init_off, init_array;
 } Expect;
 static const Expect expect_121[] = {
     {"main", {508816, 1415, 32, 641}, 510904, 2088, 0, 675, {0, 16, 647}, 12, 0x30, 10673},
+    {"subsdk0", {1623, 12820, 1030, 3924}, 19397, 6576, 11198, 667, {9, 0, 654}, 4, 0x30, 45},
+    {"sdk", {10917, 13976, 1207, 8932}, 35032, 16, 24099, 13, {8, 0, 0}, 5, 0x30, 116},
+};
+static const Expect expect_110[] = {
+    {"main", {508604, 1412, 32, 639}, 510687, 2083, 0, 673, {0, 16, 645}, 12, 0x30, 10668},
     {"subsdk0", {1623, 12820, 1030, 3924}, 19397, 6576, 11198, 667, {9, 0, 654}, 4, 0x30, 45},
     {"sdk", {10917, 13976, 1207, 8932}, 35032, 16, 24099, 13, {8, 0, 0}, 5, 0x30, 116},
 };
@@ -581,17 +688,17 @@ static const Expect expect_143[] = {
     {"subsdk0", {3424, 10927, 905, 3817}, 19073, 6557, 9092, 663, {9, 0, 654}, 0, 0x20, 45},
     {"sdk", {15013, 10135, 1079, 7832}, 34059, 10, 19036, 8, {8, 0, 0}, 0, 0x400, 83},
 };
-#define expect (RT_V143 ? expect_143 : expect_121)
+#define expect (RT_V143 ? expect_143 : RT_V110 ? expect_110 : expect_121)
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL: " __VA_ARGS__); putchar('\n'); } } while (0)
 
 #define PROBE_SYMBOL "_ZN2nn2os13GetSystemTickEv"
 #define PROBE_MAGIC 0x5eed0123456789abull
-static volatile long probe_hits;
+static volatile int32_t probe_hits;
 
 static void probe_override(Cpu *c) {
-    InterlockedIncrement(&probe_hits);
+    plat_inc32(&probe_hits);
     c->x[0] = PROBE_MAGIC;
 }
 
@@ -612,9 +719,9 @@ static void check_segments(const char *dir) {
             free(buf);
         }
         free(raw);
-        MEMORY_BASIC_INFORMATION mbi;
-        int ro = VirtualQuery((void *)(uintptr_t)m->pub.base, &mbi, sizeof mbi) && mbi.Protect == PAGE_READONLY &&
-                 mbi.RegionSize >= m->pub.data_off;
+        uint64_t ro_end;
+        int ro = plat_mem_state(m->pub.base, m->pub.base + m->pub.data_off, &ro_end) == PLAT_PROT_READ &&
+                 ro_end == m->pub.base + m->pub.data_off;
         printf("  %-8s text %#x+%#x rodata %#x+%#x: bytes %s the NSO, %s\n", m->pub.name, seg[0].mem_off, seg[0].size,
                seg[1].mem_off, seg[1].size, same ? "equal" : "DIFFER FROM", ro ? "read-only" : "NOT READ-ONLY");
         CHECK(same, "%s .text/.rodata changed after relocation", m->pub.name);
@@ -648,8 +755,9 @@ static void check_got(void) {
     CHECK(stub, "no PLT stub in main for %s", PROBE_SYMBOL);
 
     hostfn_seal();
-    Cpu *c = _aligned_malloc(sizeof(Cpu), 64);
+    Cpu *c = plat_aligned_alloc(sizeof(Cpu), 64);
     memset(c, 0, sizeof *c);
+    rt_fpcr_threshold(c);
     uint8_t *stack = mem_kernel_alloc(0x10000, 16);
     c->sp = (uint64_t)(uintptr_t)stack + 0x10000;
     c->excl_addr = ~0ull;
@@ -664,7 +772,7 @@ static void check_got(void) {
     CHECK(r2 == PROBE_MAGIC && h2 == 2, "the lifted PLT stub did not reach the host function");
     CHECK(c->x[30] == 0 && c->pc == 0 && c->x[19] == 0x1919, "rt_call did not restore x30/pc or lost x19");
     mem_kernel_free(stack, 0x10000);
-    _aligned_free(c);
+    plat_aligned_free(c);
 }
 
 int probe_loader(void) {

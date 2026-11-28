@@ -1,4 +1,4 @@
-"""Memory available to new worker processes (stdlib only, Windows)."""
+"""Memory the machine can still give to new processes, for sizing worker pools (stdlib only, Windows)."""
 import ctypes
 import ctypes.wintypes as wt
 import sys
@@ -25,9 +25,11 @@ class _JobLimits(ctypes.Structure):
 
 
 def _job_headroom():
+    """Bytes left under the memory limit of the job object this process runs in, or None without such a limit."""
     k32 = ctypes.WinDLL('kernel32', use_last_error=True)
     k32.QueryInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p]
     info = _JobLimits()
+    # A null handle asks about the job of the calling process.
     if not k32.QueryInformationJobObject(None, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info),
                                          ctypes.sizeof(info), None):
         return None
@@ -39,6 +41,7 @@ def _job_headroom():
 
 
 def available_ram():
+    """Physical memory not in use right now, capped by the job memory limit if there is one. None off Windows."""
     if sys.platform != 'win32':
         return None
     status = _MemStatus()

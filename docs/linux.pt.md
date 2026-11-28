@@ -212,12 +212,11 @@ Sempre a partir da pasta do executável (RomFS index, patches e tradutor são re
 
 ```bash
 cd build/<ver>
-TOTK_ASYNC_PREEMPT=0 ./totk
+./totk
 ```
 
 | Variável / arquivo | Uso |
 |--------------------|-----|
-| `TOTK_ASYNC_PREEMPT=0` | **Obrigatório no Linux** por enquanto (preempção assíncrona dos núcleos virtuais ainda não implementada). |
 | `build/<ver>/totk.ini` | Configurações gravadas pelo menu (F1) e por opções; modelo em [totk.ini.example](../totk.ini.example). |
 | `build/profile/` | Saves (v121); outras versões usam `build/profile-<ver>/`. |
 | `build/<ver>/logs/totk.log` | Log do host. |
@@ -229,16 +228,14 @@ Com [MangoHud](https://github.com/flightlessmango/MangoHud) (se instalado):
 
 ```bash
 cd build/<ver>
-TOTK_ASYNC_PREEMPT=0 mangohud ./totk
+mangohud ./totk
 ```
 
 Mantenha a janela em foco quando possível; perda de foco afeta captura do mouse.
 
 ## Limitações conhecidas no Linux
 
-- Teclado virtual do Switch (`nn::swkbd`): **stub** — digitar nomes in-game pode não funcionar.
-- **Write-watch** de memória guest em software (correto, porém pode impactar desempenho).
-- Alguns probes de teste (`--probe-services` relacionados ao swkbd) podem falhar; isso não impede jogar.
+- Kernel Linux 6.7 ou mais novo: o write-watch da memória guest usa proteção de escrita do userfaultfd com `PAGEMAP_SCAN`.
 - Driver NVIDIA: raro crash em `--prepare-shaders` em um shader específico; reporte com log se ocorrer in-game.
 
 ## Onde fica o quê

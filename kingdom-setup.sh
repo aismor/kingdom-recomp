@@ -85,8 +85,10 @@ if [[ ! -x "$ROOT/toolchain/hactool/hactool" ]]; then
         install -m755 "$SRC/hactool" "$OUT/hactool"
         cp "$SRC/LICENSE" "$OUT/"' _ "$HACTOOL_COMMIT"
 fi
-if [[ ! -f "$ROOT/build/xlate/totk_xlate.exe" ]]; then
-    say "building the shader translator (first run only, several minutes)..."
+# Rebuilt when its sources change too (tools/build_xlate.py identity): the install's shader cache keys follow it.
+XLATE_ID=$(box -- python -c 'import sys; sys.path.insert(0, "tools"); import build_xlate; print(build_xlate.identity())')
+if [[ ! -x "$ROOT/build/xlate/totk_xlate" || "$(cat "$ROOT/build/xlate/totk_xlate.id" 2>/dev/null)" != "$XLATE_ID" ]]; then
+    say "building the shader translator (after a change to it only, several minutes)..."
     box -- python tools/build_xlate.py
 fi
 if [[ ! -f "$ROOT/build/shader_list.tsv" ]]; then

@@ -7,9 +7,9 @@
 //   2. paced at 60 presents per second (fake clock): at most one frame per present, one frame per 2 presents, no drops;
 //   3. paced at 15 presents per second: late frames are dropped, the frame handed over is the one due.
 // Without the RomFS (no game data) it prints why and exits 0. TOTK_PROBE_MOVIE_SHOT=<file.ppm> saves the middle frame.
-#include "os.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +17,7 @@
 #include "fs.h"
 #include "host.h"
 #include "movie.h"
+#include "platform/platform.h"
 
 #define CHECK(cond, ...)                                                                                                \
     do {                                                                                                               \
@@ -125,7 +126,7 @@ static void *md_slot(PMd *m, const char *k, int create) {
     return &m->e[m->n++];
 }
 #define MDE(p) ((__typeof__(&((PMd *)0)->e[0]))(p))
-static void s_signal(Cpu *c) { InterlockedIncrement((volatile LONG *)arg_p(c, 0)); }
+static void s_signal(Cpu *c) { plat_inc32((volatile int32_t *)arg_p(c, 0)); }
 static void s_set_range(Cpu *c) { PBuf *b = arg_p(c, 0); b->off = (int)arg_x(c, 1); b->size = (int)arg_x(c, 2); }
 static void s_set_data(Cpu *c) { PBuf *b = arg_p(c, 0); b->base = arg_x(c, 1); b->cap = arg_x(c, 2); }
 static void s_base(Cpu *c) { ret_x(c, ((PBuf *)arg_p(c, 0))->base); }
@@ -160,9 +161,9 @@ static void s_set_string(Cpu *c) {
         snprintf(MDE(e)->s, sizeof MDE(e)->s, "%s", (const char *)arg_p(c, 2));
     }
 }
-static volatile LONG g_d0, g_d2;
-static void s_orig_d0(Cpu *c) { (void)c; InterlockedIncrement(&g_d0); }   // the library's deleting destructor
-static void s_orig_d2(Cpu *c) { (void)c; InterlockedIncrement(&g_d2); }
+static volatile int32_t g_d0, g_d2;
+static void s_orig_d0(Cpu *c) { (void)c; plat_inc32(&g_d0); }   // the library's deleting destructor
+static void s_orig_d2(Cpu *c) { (void)c; plat_inc32(&g_d2); }
 static void s_vtable(Cpu *c) { (void)c; rt_fatal("probe-movie: the decoder vtable was called"); }
 
 // ---- driving the entries as the game does
@@ -203,7 +204,7 @@ static void save_ppm(const char *path, const uint8_t *nv12, int w, int h) {
 static int wait_quiet(uint64_t obj) {
     for (int i = 0; i < 5000; i++) {
         if (movie_quiet(obj)) return 1;
-        Sleep(1);
+        plat_sleep_ms(1);
     }
     return 0;
 }
@@ -267,11 +268,108 @@ static int paced(uint64_t obj, const uint8_t *data, const Track *t, int limit, u
     return 0;
 }
 
+// The shape-keeping resampler (ov_movie.c movie_fit_new / movie_fit_apply) on a synthetic 1920x1080 I420 picture, which
+// needs no game data. The planes are gradients, which a box filter keeps linear, so every output sample has an expected
+// value: luma rises left to right and top to bottom, U rises left to right, V falls top to bottom. A 16:9 output must give
+// no plan; the others must give bars (Y 16, U = V 128) that are symmetric, a picture of the movie's shape once the game
+// stretches the frame, and samples of the picture where the gradients say. TOTK_PROBE_MOVIE_BENCH=1 also times the frame.
+#define FIT_CHECK(cond, ...)                                                                                           \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            printf("probe-movie: FAILED: ");                                                                           \
+            printf(__VA_ARGS__);                                                                                       \
+            printf("\n");                                                                                              \
+            rc = 1;                                                                                                    \
+            goto done;                                                                                                 \
+        }                                                                                                              \
+    } while (0)
+static int check_fit(void) {
+    enum { W = 1920, H = 1080, CW = W / 2, CH = H / 2 };
+    int rc = 0;
+    MovieFit *f = NULL;
+    uint8_t *y = malloc((size_t)W * H), *u = malloc((size_t)CW * CH), *v = malloc((size_t)CW * CH);
+    uint8_t *out = malloc((size_t)W * H * 3 / 2);
+    FIT_CHECK(y && u && v && out, "fit test buffers");
+    for (int j = 0; j < H; j++)
+        for (int i = 0; i < W; i++) y[j * W + i] = (uint8_t)(32 + 150.0 * (i + 0.5) / W + 60.0 * (j + 0.5) / H + 0.5);
+    for (int j = 0; j < CH; j++)
+        for (int i = 0; i < CW; i++) {
+            u[j * CW + i] = (uint8_t)(40 + 150.0 * (i + 0.5) / CW + 0.5);
+            v[j * CW + i] = (uint8_t)(220 - 150.0 * (j + 0.5) / CH + 0.5);
+        }
+    const uint8_t *plane[3] = {y, u, v};
+    const int stride[3] = {W, CW, CW};
+    FIT_CHECK(!movie_fit_new(W, H, 1920, 1080) && !movie_fit_new(W, H, 2560, 1440), "16:9 outputs need no plan");
+    static const unsigned outs[][2] = {{5120, 1440}, {3440, 1440}, {1280, 800}, {1920, 1200}};
+    for (int k = 0; k < 4; k++) {
+        unsigned ow = outs[k][0], oh = outs[k][1];
+        f = movie_fit_new(W, H, ow, oh);
+        FIT_CHECK(f, "%ux%u: no plan", ow, oh);
+        memset(out, 0xAA, (size_t)W * H * 3 / 2);   // a byte nothing else produces: every pixel must be written
+        movie_fit_apply(f, plane, stride, out);
+        const uint8_t *uv = out + (size_t)W * H;
+        int l = 0, r = W - 1, t = 0, b = H - 1;   // the picture's extent: where luma leaves 16, on the middle row and column
+        while (l < W && out[(H / 2) * W + l] == 16) l++;
+        while (r >= 0 && out[(H / 2) * W + r] == 16) r--;
+        while (t < H && out[t * W + W / 2] == 16) t++;
+        while (b >= 0 && out[b * W + W / 2] == 16) b--;
+        int pw = r - l + 1, ph = b - t + 1;
+        FIT_CHECK(pw > 2 && ph > 2, "%ux%u: no picture found", ow, oh);
+        FIT_CHECK(abs(l - (W - 1 - r)) <= 2 && abs(t - (H - 1 - b)) <= 2,
+                  "%ux%u: bars not symmetric: left %d right %d, top %d bottom %d", ow, oh, l, W - 1 - r, t, H - 1 - b);
+        // On screen the picture covers pw/W of the width and ph/H of the height of an ow x oh canvas; 1 = the movie's shape.
+        double shape = ((double)pw / W * ow) / ((double)ph / H * oh) / ((double)W / H);
+        FIT_CHECK(fabs(shape - 1) < 0.01, "%ux%u: picture %dx%d shows at %.3f of the movie's shape", ow, oh, pw, ph, shape);
+        FIT_CHECK(l == 0 || ph == H, "%ux%u: sideways bars with a squeezed height", ow, oh);
+        for (int j = 0; j < H; j++)   // everything outside the picture is black in luma and chroma, left and right alike
+            for (int i = 0; i < W; i++)
+                if (j < t || j > b || i < l || i > r)
+                    FIT_CHECK(out[j * W + i] == 16, "%ux%u: luma (%d,%d) is %d, not black", ow, oh, i, j, out[j * W + i]);
+        for (int j = 0; j < CH; j++)
+            for (int i = 0; i < CW; i++) {
+                int outside = 2 * j + 1 < t || 2 * j > b || 2 * i + 1 < l || 2 * i > r;
+                const uint8_t *c = uv + (size_t)j * W + 2 * i;
+                if (outside) FIT_CHECK(c[0] == 128 && c[1] == 128, "%ux%u: chroma (%d,%d) is %d/%d, not black", ow, oh, i, j,
+                                       c[0], c[1]);
+            }
+        static const double fr[] = {0.1, 0.35, 0.5, 0.8, 0.95};   // samples of the picture, as fractions of it
+        for (int a = 0; a < 5; a++)
+            for (int c = 0; c < 5; c++) {
+                int px = (int)(pw * fr[a]), py = (int)(ph * fr[c]);   // picture pixel
+                double sx = (px + 0.5) * W / pw, sy = (py + 0.5) * H / ph;   // where it comes from in the source
+                double ey = 32 + 150.0 * sx / W + 60.0 * sy / H;
+                int got = out[(t + py) * W + l + px];
+                FIT_CHECK(fabs(got - ey) <= 2, "%ux%u: luma at picture (%d,%d) is %d, want %.1f", ow, oh, px, py, got, ey);
+                int cx = px / 2, cy = py / 2, cpw = pw / 2, cph = ph / 2;
+                double sux = (cx + 0.5) * CW / cpw, svy = (cy + 0.5) * CH / cph;
+                const uint8_t *q = uv + (size_t)(t / 2 + cy) * W + 2 * (l / 2 + cx);
+                double eu = 40 + 150.0 * sux / CW, ev = 220 - 150.0 * svy / CH;
+                FIT_CHECK(fabs(q[0] - eu) <= 3 && fabs(q[1] - ev) <= 3,
+                          "%ux%u: chroma at picture (%d,%d) is U %d V %d, want U %.1f V %.1f", ow, oh, cx, cy, q[0], q[1], eu,
+                          ev);
+            }
+        if (cfg_get("TOTK_PROBE_MOVIE_BENCH")) {
+            uint64_t t0 = plat_now_ns();
+            for (int i = 0; i < 100; i++) movie_fit_apply(f, plane, stride, out);
+            printf("probe-movie: fit %ux%u: %.2f ms per frame\n", ow, oh, (plat_now_ns() - t0) / 1e8);
+        }
+        printf("probe-movie: fit %ux%u: picture %dx%d at (%d,%d) of the frame, bars Y 16 / UV 128, gradients as expected\n",
+               ow, oh, pw, ph, l, t);
+        movie_fit_free(f);
+        f = NULL;
+    }
+done:
+    movie_fit_free(f);
+    free(y), free(u), free(v), free(out);
+    return rc;
+}
+
 int probe_movie(void) {
+    if (check_fit()) return 1;
     const char *dir = rt_config()->romfs;
-    char image[MAX_PATH];
+    char image[PLAT_PATH_MAX];
     snprintf(image, sizeof image, "%s/romfs.bin", dir);
-    if (GetFileAttributesA(image) == INVALID_FILE_ATTRIBUTES) {
+    if (!plat_file_exists(image)) {
         printf("probe-movie: skipped: no RomFS image at %s (game data absent; extract it with tools/extract.py)\n", image);
         return 0;
     }
@@ -334,12 +432,13 @@ int probe_movie(void) {
                                                   movie_symbols[i]);
     hostfn_seal();
     movie_set_guest(&g);
-    C = _aligned_malloc(sizeof(Cpu), 64);
+    C = plat_aligned_alloc(sizeof(Cpu), 64);
     CHECK(C, "Cpu allocation");
     memset(C, 0, sizeof *C);
+    rt_fpcr_threshold(C);
 
     uint64_t obj_mem[2] = {0}, obj = U(obj_mem);
-    volatile LONG ev[4] = {0};
+    volatile int32_t ev[4] = {0};
     uint64_t events[4] = {U(&ev[0]), U(&ev[1]), U(&ev[2]), U(&ev[3])};
     PMd cfg = {0};
     C->x[0] = U(&cfg);
@@ -377,9 +476,7 @@ int probe_movie(void) {
     int sent = 0, eos_sent = 0, got = 0, eos = 0, formats = 0;
     int64_t prev = INT64_MIN;
     double luma_lo = 255, luma_hi = 0;
-    LARGE_INTEGER f0, f1, qf;
-    QueryPerformanceFrequency(&qf);
-    QueryPerformanceCounter(&f0);
+    uint64_t f0 = plat_now_ns();
     for (int idle = 0; !eos;) {
         if (feed(obj, data, &t, &sent, t.n, &eos_sent)) return 1;
         movie_tick(C);
@@ -419,11 +516,10 @@ int probe_movie(void) {
         if (progress) idle = 0;
         else {
             CHECK(++idle < 20000, "no output for 20 s (%d of %d frames out, %d in)", got, t.n, sent);
-            Sleep(1);
+            plat_sleep_ms(1);
         }
     }
-    QueryPerformanceCounter(&f1);
-    double wall = (double)(f1.QuadPart - f0.QuadPart) / (double)qf.QuadPart;
+    double wall = (double)(plat_now_ns() - f0) / 1e9;
     MovieStats st;
     CHECK(movie_stats(obj, &st), "stats");
     CHECK(got == t.n, "%d frames out of %d in", got, t.n);
@@ -431,10 +527,10 @@ int probe_movie(void) {
           (unsigned long long)st.frames, (unsigned long long)st.errors);
     CHECK(formats, "GetOutputBuffer's format does not describe the NV12 frame");
     CHECK(ev[MOVIE_EV_INPUT] > 0 && ev[MOVIE_EV_OUTPUT] > 0 && ev[MOVIE_EV_FORMAT] == 1 && ev[MOVIE_EV_ERROR] == 0,
-          "events: input %ld output %ld format %ld error %ld", ev[0], ev[1], ev[2], ev[3]);
+          "events: input %d output %d format %d error %d", ev[0], ev[1], ev[2], ev[3]);
     CHECK(luma_hi - luma_lo > 1 || luma_hi > 4, "decoded pictures look blank (centre luma %.1f-%.1f)", luma_lo, luma_hi);
     double avg = st.decode_ns / 1e6 / (double)st.frames;
-    printf("probe-movie: unpaced: %d frames, %dx%d NV12, PTS in order, events input %ld output %ld format %ld; centre "
+    printf("probe-movie: unpaced: %d frames, %dx%d NV12, PTS in order, events input %d output %d format %d; centre "
            "luma %.1f-%.1f\n", got, t.w, t.h, ev[0], ev[1], ev[2], luma_lo, luma_hi);
     printf("probe-movie: decode %.2f ms per frame (max %.2f ms) on the worker; %.1f frames/s through the API\n", avg,
            st.max_ns / 1e6, got / wall);
@@ -475,7 +571,7 @@ int probe_movie(void) {
     free(frame);
     free(data);
     free(t.f);
-    _aligned_free(C);
+    plat_aligned_free(C);
     printf("probe-movie: passed\n");
     return 0;
 }
