@@ -371,8 +371,9 @@ def build_python(out, llvm, sysroot):
                     ignore=shutil.ignore_patterns('test', 'idlelib', 'turtledemo', '__pycache__', '*.a'))
     exe = py / 'bin' / 'python3'
     env = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK='1')
-    run([exe, '-m', 'pip', 'install', '--no-compile', '--only-binary', ':all:', '-r',
-         ROOT / 'tools' / 'requirements-installer.txt'], env=env, stdout=subprocess.DEVNULL)
+    run([exe, '-m', 'pip', 'install', '--no-compile', '--only-binary', ':all:',
+         '--no-binary-package', 'proxy-tools', '-r', ROOT / 'tools' / 'requirements-installer.txt'],
+        env=env, stdout=subprocess.DEVNULL)
     run([exe, '-m', 'pip', 'uninstall', '-y', 'pip'], stdout=subprocess.DEVNULL)   # the setup installs nothing
     build_tk_xft(out, llvm, sysroot)
     strip(py, out / 'llvm' / 'bin' / 'llvm-strip')

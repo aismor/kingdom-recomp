@@ -270,7 +270,7 @@ def build_python(out):
     env = dict(os.environ, UV_CACHE_DIR=str(MAIN_ROOT / 'toolchain' / 'uv-cache'))
     run(['uv', 'pip', 'install', '--target', py / 'Lib' / 'site-packages', '--python', sys.executable,
          '--python-platform', 'windows', '--python-version', '3.14', '--only-binary', ':all:',
-         '-r', ROOT / 'tools' / 'requirements-installer.txt'], env=env)
+         '--no-binary-package', 'proxy-tools', '-r', ROOT / 'tools' / 'requirements-installer.txt'], env=env)
     shutil.rmtree(py / 'Lib' / 'site-packages' / 'bin', ignore_errors=True)   # numpy/cffi console scripts
     tk = tcltk_files()
     for dll in ('_tkinter.pyd', 'tcl90.dll', 'tcl9tk90.dll', 'zlib1.dll'):
@@ -383,10 +383,35 @@ def collect_licenses(out):
 
 # ---- runtime/, recomp/, tools/, data/ ---------------------------------------------------------------------------------
 
+def materialize_runtime_gen(version):
+    """CI and release builders without a full lift still need layout.json and patches.h for --make-runtime-lib."""
+    gen = MAIN_ROOT / 'generated' / version
+    if (gen / 'layout.json').is_file() and (gen / 'patches.h').is_file():
+        return True
+    stub = ROOT / 'tools' / 'data' / f'runtime-layout-{version}.json'
+    layout_h = ROOT / 'tools' / 'data' / f'runtime-layout-{version}.h'
+    patches_txt = ROOT / 'recomp' / f'patches-{version}.txt'
+    if not stub.is_file() or not layout_h.is_file() or not patches_txt.is_file():
+        return False
+    sys.path.insert(0, str(ROOT / 'recomp'))
+    import patches  # noqa: PLC0415
+    gen.mkdir(parents=True, exist_ok=True)
+    if not (gen / 'layout.json').is_file():
+        shutil.copy2(stub, gen / 'layout.json')
+    shutil.copy2(layout_h, gen / 'layout.h')
+    mods = [(m['name'], int(m['base'], 16), int(m['size'], 16))
+            for m in json.loads((gen / 'layout.json').read_text(encoding='utf-8'))]
+    table = patches.load(patches_txt, mods)
+    (gen / 'patches.h').write_text(patches.header_text(table, check_content.GENERATED_MARKER), encoding='utf-8')
+    return True
+
+
 def lifted_version():
     """The game version whose generated C the runtime library and --prove build against: v121, else v143."""
     for version in ('v121', 'v143'):
         if (MAIN_ROOT / 'generated' / version / 'layout.json').is_file():
+            return version
+        if materialize_runtime_gen(version):
             return version
     sys.exit('neither generated/v121 nor generated/v143 exists: extract a game version and lift it first '
              '(tools/extract.py, recomp/gen.py; docs/building.md)')
