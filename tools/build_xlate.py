@@ -1,8 +1,9 @@
 """Build the shader translator: build/xlate/totk_xlate.exe (Ryujinx 1.3.2 + patches, NativeAOT, SPIR-V for Vulkan).
 
 Copies tools/vendor/ryujinx to build/xlate/ryujinx, applies tools/xlate/patches/*.patch there (tools/vendor stays
-byte-identical; 0001-0004 are MNG's, 0005-0009 are ours), then runs `dotnet publish`. Needs the .NET 10 SDK, the MSVC build
-tools and vswhere.exe (docs/building.md). Run with .venv.
+byte-identical; 0001-0004 are MNG's, 0005-0013 and 0015-0017 are ours), then runs `dotnet publish`. Needs the .NET 10 SDK, the MSVC build
+tools and vswhere.exe (docs/building.md). Run with .venv. On Linux it builds build/xlate/totk_xlate for linux-x64, which
+NativeAOT links with the system's clang (no MSVC); NativeAOT builds for the OS it runs on only.
 
 Next to the exe it writes totk_xlate.id: the translator identity, a sha256 over everything the build reads (this script,
 Program.cs, the csproj, the patches, the vendor tree). runtime/gfx_shader.c puts it into every shader cache key, so a
@@ -28,6 +29,8 @@ VENDOR = ROOT / "tools" / "vendor" / "ryujinx"
 MNG_VENDOR = ROOT / "refs" / "MacNativeGames" / "vendor" / "ryujinx"
 XLATE = ROOT / "tools" / "xlate"
 BUILD = ROOT / "build" / "xlate"
+WIN = os.name == "nt"
+EXE = "totk_xlate.exe" if WIN else "totk_xlate"
 VSWHERE_DIR = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer"
 
 
@@ -48,7 +51,7 @@ def mng_pin() -> str:
     """The MacNativeGames commit tools/fetch_refs.sh pins."""
     for line in (ROOT / "tools" / "fetch_refs.sh").read_text(encoding="utf-8").splitlines():
         f = line.split()
-        if len(f) == 4 and f[:2] == ["fetch", "MacNativeGames"]:
+        if len(f) >= 4 and f[:2] == ["fetch", "MacNativeGames"]:   # a fifth word asks for the history
             return f[3]
     sys.exit("tools/fetch_refs.sh pins no MacNativeGames commit")
 
@@ -96,8 +99,8 @@ def prepare_sources() -> Path:
     for junk in list(src.glob("src/*/obj")) + list(src.glob("src/*/bin")):
         shutil.rmtree(junk)
     patches = sorted((XLATE / "patches").glob("*.patch"))
-    if len(patches) != 11:
-        sys.exit(f"expected 11 patches, found {len(patches)}")
+    if len(patches) != 16:
+        sys.exit(f"expected 16 patches, found {len(patches)}")
     for patch in patches:
         # git apply works outside a repository when given a directory; --check first so a failure names the patch.
         for extra in (["--check"], []):
@@ -141,17 +144,17 @@ def main() -> None:
         global BUILD
         BUILD = a.out.resolve()
     if a.id_only:
-        write_identity(BUILD / "totk_xlate.exe")
+        write_identity(BUILD / EXE)
         return
     started = time.time()
     dotnet = shutil.which("dotnet")
     if not dotnet:
         sys.exit("missing: dotnet (.NET 10 SDK)")
-    windows = sys.platform == "win32"
-    if windows and not (VSWHERE_DIR / "vswhere.exe").is_file() and not shutil.which("vswhere"):
-        sys.exit(f"missing: vswhere.exe (expected in {VSWHERE_DIR}); NativeAOT cannot link without it")
     env = dict(os.environ)
-    env["PATH"] = str(VSWHERE_DIR) + os.pathsep + env["PATH"]
+    if WIN:
+        if not (VSWHERE_DIR / "vswhere.exe").is_file() and not shutil.which("vswhere"):
+            sys.exit(f"missing: vswhere.exe (expected in {VSWHERE_DIR}); NativeAOT cannot link without it")
+        env["PATH"] = str(VSWHERE_DIR) + os.pathsep + env["PATH"]
 
     verify_vendor()
     src = prepare_sources()
@@ -163,19 +166,18 @@ def main() -> None:
     out = BUILD / "publish"
     shutil.rmtree(out, ignore_errors=True)
     cmd = [
-        dotnet, "publish", str(work / "totk_xlate.csproj"), "-c", "Release", "-r", "win-x64" if windows else "linux-x64",
+        dotnet, "publish", str(work / "totk_xlate.csproj"), "-c", "Release", "-r", "win-x64" if WIN else "linux-x64",
         "-p:PublishAot=true", "-p:InvariantGlobalization=true", f"-p:RyuSrc={src}", "-o", str(out),
     ]
-    if a.llvm and not windows:
+    if a.llvm:
         env["PATH"] = str(a.llvm.resolve() / "bin") + os.pathsep + env["PATH"]
         cmd += ["-p:CppCompilerAndLinker=clang", "-p:LinkerFlavor=lld"]
-    if a.sysroot and not windows:
+    if a.sysroot:
         cmd.append(f"-p:SysRoot={a.sysroot.resolve()}")
     if subprocess.run(cmd, env=env).returncode != 0:
         sys.exit("dotnet publish failed")
-    # The Linux build keeps the .exe name: runtime/gfx_shader.c init_paths looks for totk_xlate.exe on both.
-    exe = BUILD / "totk_xlate.exe"
-    shutil.copy2(out / ("totk_xlate.exe" if windows else "totk_xlate"), exe)
+    exe = BUILD / EXE
+    shutil.copy2(out / EXE, exe)
     write_identity(exe)
     print(f"built {exe} ({exe.stat().st_size / 1e6:.1f} MB) in {time.time() - started:.0f} s")
 

@@ -6,7 +6,6 @@
 //
 // Objects are stored in place in the NVN object memory the game provides (nvn_obj.h); every argument is read from the
 // AAPCS64 registers (host.h arg_x / arg_p) and every result returned with ret_x.
-#include "os.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +15,8 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_pool_index.h"
+#include "vk_ahead.h"
+#include "platform/platform.h"
 
 #define DEV_MAGIC MAGIC('D', 'E', 'V', 0)
 #define QUEUE_MAGIC MAGIC('Q', 'U', 'E', 'U')
@@ -53,13 +54,19 @@ void nvn_guest_written(uint64_t addr, uint64_t size) {
     if (size) gfx_backend()->guest_written(addr, size);
 }
 
+// The camera jitter of 1.4.3 (vk_dlaa.c); a weak default like the hooks below.
+void vk_dlaa_camera_copied(uint64_t lr, uint64_t dst, uint64_t off);
+__attribute__((weak)) void vk_dlaa_camera_copied(uint64_t lr, uint64_t dst, uint64_t off) { (void)lr, (void)dst, (void)off; }
+
 // memcpy of pool storage the GPU rendered into must copy what the GPU wrote: TotK moves its generated grass maps
 // between pools with memcpy. Copies below 1 KiB skip the check; the copy itself is memmove, as overlapping
-// arguments are undefined for memcpy anyway.
+// arguments are undefined for memcpy anyway. TotK 1.4.3 copies its camera matrices with 64-byte memcpys
+// (f_70000e31d4); x8 holds the member's offset in the block there (vk_dlaa.c vk_dlaa_camera_copied).
 static void ov_memcpy(Cpu *c) {
     uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
     if (n >= 1024) gfx_backend()->guest_read(src, n);
     memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    if (n == 64) vk_dlaa_camera_copied(c->x[30], dst, c->x[8]);
     ret_x(c, dst);
 }
 HOST_OVERRIDE("memcpy", ov_memcpy);
@@ -72,7 +79,7 @@ __attribute__((weak)) int gfx_replay_async(void) { return 0; }
 __attribute__((weak)) uint64_t gfx_replayed_submits(void) { return nvn_submit_count(); }
 
 // ---------- pools: GPU window (section 3.1) and the address index
-static SRWLOCK pool_lock = SRWLOCK_INIT;   // guards gva and index
+static PlatMutex pool_lock = PLAT_MUTEX_INIT;   // guards gva and index
 typedef struct { uint64_t lo, hi; } Span;
 enum { GVA_MAX = 1024 };
 static Span gva[GVA_MAX];   // ranges handed out in the GPU window, sorted by lo
@@ -81,7 +88,7 @@ static pidx pool_index;
 
 // First fit in [RT_GPU_VA_BASE, +RT_GPU_VA_SIZE); size is a multiple of 64 KiB, so every range stays 64 KiB aligned.
 static uint64_t gva_alloc(uint64_t size) {
-    AcquireSRWLockExclusive(&pool_lock);
+    plat_mutex_lock(&pool_lock);
     uint64_t at = RT_GPU_VA_BASE, r = 0;
     int i = 0;
     for (; i < ngva && gva[i].lo - at < size; i++) at = gva[i].hi;
@@ -91,42 +98,42 @@ static uint64_t gva_alloc(uint64_t size) {
         ngva++;
         r = at;
     }
-    ReleaseSRWLockExclusive(&pool_lock);
+    plat_mutex_unlock(&pool_lock);
     return r;
 }
 
 static void gva_free(uint64_t lo) {
-    AcquireSRWLockExclusive(&pool_lock);
+    plat_mutex_lock(&pool_lock);
     for (int i = 0; i < ngva; i++)
         if (gva[i].lo == lo) {
             memmove(gva + i, gva + i + 1, (size_t)(ngva - i - 1) * sizeof *gva);
             ngva--;
             break;
         }
-    ReleaseSRWLockExclusive(&pool_lock);
+    plat_mutex_unlock(&pool_lock);
 }
 
 static void index_add(const pool_t *o) {
     uintptr_t lo = (uintptr_t)o->mem;
     pidx_ent e = {.lo = lo, .hi = lo + o->size, .base = lo, .gpu = lo, .key = o};
-    AcquireSRWLockExclusive(&pool_lock);
+    plat_mutex_lock(&pool_lock);
     pidx_remove(&pool_index, o, NULL);   // a pool object initialized again without Finalize
     int ok = pidx_insert(&pool_index, &e);
-    ReleaseSRWLockExclusive(&pool_lock);
+    plat_mutex_unlock(&pool_lock);
     if (!ok) rt_fatal("nvn: out of memory for the pool index");
 }
 
 static void index_del(const pool_t *o) {
-    AcquireSRWLockExclusive(&pool_lock);
+    plat_mutex_lock(&pool_lock);
     pidx_remove(&pool_index, o, NULL);
-    ReleaseSRWLockExclusive(&pool_lock);
+    plat_mutex_unlock(&pool_lock);
 }
 
 const pool_t *nvn_pool_find(uint64_t addr, uint64_t len) {
-    AcquireSRWLockShared(&pool_lock);
+    plat_mutex_lock_shared(&pool_lock);
     const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, len);
     const pool_t *p = e ? e->key : NULL;
-    ReleaseSRWLockShared(&pool_lock);
+    plat_mutex_unlock_shared(&pool_lock);
     return p;
 }
 
@@ -456,7 +463,8 @@ NVN_API(nvnBufferFlushMappedRange) {
 }
 
 // ---------- Sync and events
-// A sync is a fence value: fenced = 1 after QueueFenceSync (the newest submit), 3 after WindowAcquireTexture (fence 0).
+// A sync is a fence value: fenced = 1 after QueueFenceSync (the newest submit) or the submit of a CommandBufferFenceSync
+// record (that submit), 3 after WindowAcquireTexture (fence 0).
 // NVNboolean nvnSyncInitialize(NVNsync *s, NVNdevice *d)
 NVN_API(nvnSyncInitialize) {
     *(sync_t *)arg_p(c, 0) = (sync_t){SYNC_MAGIC, 0, 0};
@@ -471,6 +479,78 @@ NVN_API(nvnQueueFenceSync) {
     s->fenced = 1;
     s->fence = nvn_fence_last();
 }
+// CommandBufferFenceSync at its submit (nvn_api_cmd.c nvn_submit_fence_syncs): the value first, then fenced, so a
+// thread that sees fenced waits for this value or a newer one. A sync finalized since the record is left alone.
+void nvn_sync_fence(sync_t *s, uint64_t fence) {
+    if (!s || s->magic != SYNC_MAGIC) return;
+    __atomic_store_n(&s->fence, fence, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->fenced, 1, __ATOMIC_RELEASE);
+}
+// TOTK_SYNC_AHEAD=1: one more frame in flight. Each frame the game waits (one nvnSyncWait, frame_wait_lr) for
+// the frame it presented last; on the Switch that work is long done by then, here it is still in the replay and on the
+// GPU (about 11 ms from the submit), and the wait sets the frame time. With the switch on, that wait, and only that
+// one, waits for the frame before it instead. What the game reads back of GPU results after the wait can then be a
+// frame old; a buffer that holds no older result is waited for when the game invalidates it (vk_memory.c
+// vk_mem_shadow_read). The wait still lasts until the replay thread submitted the asked value, so every copy the
+// replay makes of the game's memory at record time (uniform snapshots, CPU texture uploads, the staged mirror syncs)
+// holds the asked frame's bytes before the game writes the next. Two forms, by shadow storage:
+// - shadow on: the game's CPU writes to memory the GPU still reads reach the GPU only through shadow copies, which are
+//   queued for the GPU or wait (nvn_sync_ahead_guard).
+// - shadow off (in place, Savage Wind's form): the GPU reads the game's own memory; the back end's guards (vk_ahead.c
+//   vk_ahead_init) keep its GPU-timeline reads off memory the game writes after the wait, and a value whose result the
+//   game reads at once (vk_ahead_oneshot: a one-off small target, a samples-passed report with
+//   TOTK_SYNC_AHEAD_QUERIES) is waited for, only up to that value.
+// pa_fence: the newest fence at the latest present and the one before, present thread only for writes. pa_guard: the
+// newest value the game was told is done early.
+static uint64_t pa_fence[2], pa_guard;
+// The return address of that wait. 1.1.0: 0x7000b39aa4, 1.2.1: 0x7000b23dfc, 1.4.3: 0x70002db99c. The second
+// nvnSyncWait in 1.1.0 f_7000b39a00 and 1.4.3 f_70002db8ac uses the per-frame sync, like on 1.2.1; the first
+// call waits on one object's sync behind a mode check. 0: no site known, the switch stays off.
+static uint64_t frame_wait_lr(void) {
+    if (rt_game_version == 110) return 0x7000b39aa4ull;
+    return rt_game_version == 121 ? 0x7000b23dfcull : rt_game_version == 143 ? 0x70002db99cull : 0;
+}
+// TOTK_SYNC_AHEAD=check (vk_ahead.c): the wait stays exact; the presents and the wait note what the one-frame-late
+// wait would have waited for, and the back end counts what that would have raced. sync_mode: 0 off, 1 on, 2 check.
+static int sync_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = cfg_value("TOTK_SYNC_AHEAD");
+        int on = strcmp(v, "0") != 0 && strcmp(v, "check") != 0, check = !strcmp(v, "check");
+        // In place (no shadow storage) the guards cover the VRAM mirrors' copies; with memory = import the GPU reads
+        // vertex, index and storage data straight from the game's memory, and a check run (TOTK_MEMORY=import,
+        // islands) saw the game rewrite ~10 KiB of them a frame after the wait, particles mostly.
+        if (on && !vk_mem_shadow_on() && !vk_mem_mirror_on()) {
+            rt_log("nvn: TOTK_SYNC_AHEAD needs shadow storage or the VRAM mirrors (memory = import reads the game's "
+                   "vertex and storage data in place); the game waits for the GPU as before");
+            on = 0;
+        }
+        if ((on || check) && !frame_wait_lr()) {
+            rt_log("nvn: TOTK_SYNC_AHEAD: no frame wait site is known for this game version; the game waits for the "
+                   "GPU as before");
+            on = check = 0;
+        }
+        // The depth query patch (set qstamp, patches-v143.txt) is switched by TOTK_SYNC_AHEAD too: a refused switch
+        // leaves the game's own frame number check, as with the switch off.
+        if (!on) rt_patch_switch(rt_patch_set("qstamp"), 0);
+        // The Vulkan back end decides the mode while it starts (vk_memory.c mirror_mode), after it knows whether shadow
+        // storage is on, before the game's first present or wait.
+        if (on)
+            rt_log("nvn: TOTK_SYNC_AHEAD: a wait for the frame presented last waits for the frame before it (%s)",
+                   vk_mem_shadow_on() ? "shadow storage" : "in place, with the back end's guards");
+        mode = on ? 1 : check ? 2 : 0;
+    }
+    return mode;
+}
+static int sync_ahead(void) { return sync_mode() == 1; }
+void nvn_sync_ahead_present(void) {
+    if (!sync_mode()) return;
+    __atomic_store_n(&pa_fence[1], __atomic_load_n(&pa_fence[0], __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    __atomic_store_n(&pa_fence[0], nvn_fence_last(), __ATOMIC_RELEASE);
+}
+uint64_t nvn_sync_ahead_guard(void) { return __atomic_load_n(&pa_guard, __ATOMIC_ACQUIRE); }
+int nvn_sync_ahead_on(void) { return sync_ahead(); }
+
 // NVNsyncWaitResult nvnSyncWait(const NVNsync *s, uint64_t timeout_ns): a sync never fenced reports a timeout at once;
 // a fenced one is released only after the back end completed that fence value
 NVN_API(nvnSyncWait) {
@@ -478,13 +558,50 @@ NVN_API(nvnSyncWait) {
     uint64_t timeout = arg_x(c, 1);
     if (!s->fenced) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
     const GfxBackend *b = gfx_backend();
-    if (b->fence_done() >= s->fence) { b->cpu_synced(s->fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
+    uint64_t want = s->fence, lag = s->fence;
+    // Only the game's per-frame wait lags, and not a poll (timeout 0).
+    int mode = timeout && c->x[30] == frame_wait_lr() ? sync_mode() : 0, behind = b->fence_done() < want;
+    // The detector (vk_ahead.c): check mode, or the switch on with TOTK_SYNC_AHEAD_CHECK=1.
+    int det = mode && vk_ahead_on;
+    if (det) vk_ahead_frame_entry();
+    // check: every frame as if the GPU were behind (the question is what the game writes, not this machine's timing)
+    if (mode == 2 || (mode && behind)) {
+        uint64_t p0 = __atomic_load_n(&pa_fence[0], __ATOMIC_ACQUIRE);
+        uint64_t p1 = __atomic_load_n(&pa_fence[1], __ATOMIC_ACQUIRE);
+        if (want <= p0 && want > p1) lag = p1;
+        if (mode == 1 && lag < want) {   // a value in (lag, want] whose result the game reads at once: up to it
+            uint64_t o = vk_ahead_oneshot(lag, want);
+            if (o > lag) lag = o;
+        }
+        if (mode == 1) want = lag;
+    }
+    if (want != s->fence) {   // the replay of the asked value is done first: the guard then covers every copy of it
+        {
+            NVN_BLOCKING();
+            gfx_replay_wait_value(s->fence);
+        }
+        uint64_t g = __atomic_load_n(&pa_guard, __ATOMIC_RELAXED);
+        while (s->fence > g &&
+               !__atomic_compare_exchange_n(&pa_guard, &g, s->fence, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+        vk_mem_shadow_fence();   // a shadow sync that read the old guard finishes before the game writes again
+    }
+    if (b->fence_done() >= want) {
+        if (det) vk_ahead_frame_lag(s->fence, lag, behind);
+        b->cpu_synced(want == s->fence ? s->fence : b->fence_done());
+        if (det) vk_ahead_frame_done(1);
+        if (mode == 1) vk_counter_frame();
+        ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+        return;
+    }
     int ok;
     {
         NVN_BLOCKING();
-        ok = b->fence_wait(s->fence, timeout);
+        ok = b->fence_wait(want, timeout);
     }
-    if (ok) b->cpu_synced(s->fence);
+    if (det) vk_ahead_frame_lag(s->fence, lag, behind);
+    if (ok) b->cpu_synced(want == s->fence ? s->fence : b->fence_done());
+    if (det) vk_ahead_frame_done(ok);
+    if (mode == 1) vk_counter_frame();
     ret_x(c, ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
 }
 // void nvnEventBuilderSetDefaults(NVNeventBuilder *b)
@@ -599,18 +716,19 @@ NVN_API(nvnQueueSubmitCommands) {
     uint64_t f;
     if (gfx_replay_async()) {
         // Prepare and queue under one lock: submit numbers follow queue order (gfx_replayed_submits).
-        static SRWLOCK submit_lock = SRWLOCK_INIT;
+        static PlatMutex submit_lock = PLAT_MUTEX_INIT;
         uint64_t local[32], *hs = n <= 32 ? local : malloc(sizeof *hs * (size_t)n);
         if (!hs) rt_fatal("nvn: out of memory (submit of %d handles)", n);
-        AcquireSRWLockExclusive(&submit_lock);
+        plat_mutex_lock(&submit_lock);
         nvn_submit_prepare_async(h, hs, n);
         f = gfx_backend()->submit(hs, n);
-        ReleaseSRWLockExclusive(&submit_lock);
+        plat_mutex_unlock(&submit_lock);
         if (hs != local) free(hs);
     } else {
         nvn_submit_prepare(h, n);
         f = gfx_backend()->submit(h, n);
     }
+    nvn_submit_fence_syncs(h, n, f);   // the syncs this submit's CommandBufferFenceSync records name wait for f
     uint64_t prev = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&lod_fence[no % LOD_RING], f, __ATOMIC_RELAXED);
@@ -631,7 +749,7 @@ static void obs_release_read(Cpu *c) {
     uint64_t e = __atomic_load_n(&lod_entered, __ATOMIC_SEQ_CST);
     if (!e) return;
     NVN_BLOCKING();
-    for (int i = 0; i < 200 && __atomic_load_n(&lod_issued, __ATOMIC_SEQ_CST) < e; i++) Sleep(1);
+    for (int i = 0; i < 200 && __atomic_load_n(&lod_issued, __ATOMIC_SEQ_CST) < e; i++) plat_sleep_ms(1);
     uint64_t f = __atomic_load_n(&lod_fence[e % LOD_RING], __ATOMIC_RELAXED);
     if (gfx_backend()->fence_done() < f) gfx_backend()->fence_wait(f, 200000000ull);
 }

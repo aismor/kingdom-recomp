@@ -39,6 +39,8 @@ chmod +x Kingdom-Setup-*-x86_64.AppImage
 ./Kingdom-Setup-*-x86_64.AppImage
 ```
 
+The window is the installer's web page when the AppImage's Python can load the system's WebKitGTK 4.1 and PyGObject; otherwise the Tk window opens, with the same screens (`TOTK_INSTALLER_UI=tk` forces Tk). When it opens it asks for the latest release of `aismor/kingdom-recomp` and offers **Update**: it downloads the new AppImage, checks its SHA-256 and replaces the current one beside `$APPIMAGE` (`KINGDOM_NO_UPDATE_CHECK=1` turns the check off).
+
 The built game carries `libSDL3.so.0` beside it and links Opus, libvpx and zstd statically: only the Vulkan loader comes from the system. The temp folder is `.setup-temp` inside the install folder; at the end only the install logs remain there. To build the AppImage: `python tools/make_release_linux.py --out build/release/Kingdom-Setup-linux --appimage build/release/Kingdom-Setup-x86_64.AppImage` (the `.github/workflows/release.yml` workflow does it, and the Windows zip, on every `v*` tag).
 
 ## Installer (easy path)
@@ -56,6 +58,8 @@ cd kingdom-recomp
 ```
 
 The first run builds the container image, `hactool`, the shader translator and the shader list (a few minutes, needs internet). The CPU and Vulkan check and the shader translation (`totk --prepare-shaders`) run on the host, outside the container, because they need the GPU: the translation runs after you close the window. The game files and the install folder must be under your home, `/run/media`, `/media` or `/mnt`, the folders the container sees.
+
+The window is drawn by the WebKitGTK 4.1 the container carries. `./kingdom-setup.sh --launch <install folder>` opens straight on that install's play or update screen. With `GITHUB_TOKEN` set in the environment, the script passes it to the container by name only, and the community cheats search covers every public repository ([cheats.md](cheats.md)).
 
 To play: `cd <install folder> && ./totk`. The steps below are the manual path, for development.
 
@@ -204,12 +208,11 @@ Always run from the executable directory (RomFS index, patches, and translator p
 
 ```bash
 cd build/<ver>
-TOTK_ASYNC_PREEMPT=0 ./totk
+./totk
 ```
 
 | Variable / file | Purpose |
 |-----------------|--------|
-| `TOTK_ASYNC_PREEMPT=0` | **Required on Linux** for now (async guest preemption not implemented yet). |
 | `build/<ver>/totk.ini` | Settings from the in-game menu (F1) and options; see [totk.ini.example](../totk.ini.example). |
 | `build/profile/` | Saves for v121; other versions use `build/profile-<ver>/`. |
 | `build/<ver>/logs/totk.log` | Host log file. |
@@ -221,16 +224,14 @@ With [MangoHud](https://github.com/flightlessmango/MangoHud) installed:
 
 ```bash
 cd build/<ver>
-TOTK_ASYNC_PREEMPT=0 mangohud ./totk
+mangohud ./totk
 ```
 
 Keep the window focused when possible; unfocused windows affect mouse capture behavior.
 
 ## Known Linux limitations
 
-- Switch software keyboard (`nn::swkbd`): **stub** — in-game text entry may not work.
-- Guest **write-watch** is implemented in software (correct but may affect performance).
-- Some test probes (`--probe-services` for swkbd) may fail; gameplay can still work.
+- Linux 6.7 or later: the guest write watch uses userfaultfd write protection with `PAGEMAP_SCAN`.
 - NVIDIA: occasional `--prepare-shaders` crash on one vertex shader; report with logs if it happens in-game.
 
 ## Layout

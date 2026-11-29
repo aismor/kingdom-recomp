@@ -5,7 +5,6 @@
 // service validates every section against the header, keeps server-side voice state, advances it in real time (one
 // frame of sample_count / sample_rate seconds per render tick, signalling the renderer's event) and writes the output
 // status the client expects. The mixer behind it is audio_mixer.c.
-#include "os.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,10 +13,11 @@
 #include "audren.h"
 #include "host.h"
 #include "ipc.h"
+#include "platform/platform.h"
 
-static volatile long g_live;
+static volatile int32_t g_live;
 
-long audren_renderers_live(void) { return InterlockedCompareExchange(&g_live, 0, 0); }
+long audren_renderers_live(void) { return plat_cas32(&g_live, 0, 0); }
 
 static int revision_number(uint32_t rev) { return (int)(rev >> 24) - '0'; }
 
@@ -44,7 +44,7 @@ static AudioRenderer *renderer_new(const AudrenParameter *p) {
     r->effects = calloc((size_t)(p->effect_count ? p->effect_count : 1), sizeof *r->effects);
     r->channels = calloc((size_t)p->voice_count * 6, sizeof *r->channels);
     need(r->voices && r->pools && r->mixes && r->sinks && r->effects && r->channels, "renderer tables");
-    InitializeSRWLock(&r->lock);
+    plat_mutex_init(&r->lock);
     r->event = kern_event_new();
     r->state = 1;   // stopped
     return r;
@@ -86,6 +86,7 @@ static void voice_reset(ServerVoice *v) {
     v->loops_done = 0;
     memset(&v->adpcm, 0, sizeof v->adpcm);
     memset(v->biquad_state, 0, sizeof v->biquad_state);
+    v->cat = 0;
 }
 
 static void update_voice(AudioRenderer *r, const AudrenVoiceIn *in) {
@@ -195,7 +196,7 @@ static void request_update(AudioRenderer *r, const uint8_t *input, uint64_t in_s
     memcpy(&h, input, sizeof h);
     need(h.total <= in_size, "update total size");
     Reader in = {input + sizeof h, input + h.total};
-    AcquireSRWLockExclusive(&r->lock);
+    plat_mutex_lock(&r->lock);
     r->revision = h.revision;
     const int vc = r->param.voice_count, ec = r->param.effect_count, sc = r->param.sink_count,
               mc = r->param.submix_count + 1;
@@ -313,16 +314,14 @@ static void request_update(AudioRenderer *r, const uint8_t *input, uint64_t in_s
     w += 0x10;                    // performance: nothing written
     w += AUDREN_BEHAVIOR_OUT;     // behavior: no errors
     memcpy(w, &r->elapsed_frames, 8);
-    ReleaseSRWLockExclusive(&r->lock);
+    plat_mutex_unlock(&r->lock);
 }
 
 // ---- render tick: one frame each time the output device has taken the ring below its target (audio_mixer_pace_ns),
 // or every sample_count / sample_rate seconds of the host clock without a device, while stopped or while it stalls
-static void advance_voice(AudioRenderer *r, ServerVoice *v, double out_seconds) {
+static void advance_voice(AudioRenderer *r, ServerVoice *v) {
     if (!v->in.in_use || v->state != SV_STARTED || !v->in.sample_rate) return;
-    double want = v->fraction + out_seconds * v->in.sample_rate * (v->in.pitch > 0 ? v->in.pitch : 1.0);
-    uint64_t samples = (uint64_t)want;
-    v->fraction = want - (double)samples;
+    uint64_t samples = audio_voice_consumed(r, v, (int)r->param.sample_count);
     while (samples && v->valid[v->index]) {
         AudrenWaveBuffer *b = &v->buffers[v->index];
         uint64_t length = (uint64_t)(b->end - b->start), left = length - v->offset;
@@ -349,50 +348,48 @@ static void advance_voice(AudioRenderer *r, ServerVoice *v, double out_seconds) 
     }
 }
 
-static void wait_ns(HANDLE timer, uint64_t ns) {
-    LARGE_INTEGER due = {.QuadPart = -(LONGLONG)((ns + 99) / 100)};   // relative, 100 ns units
-    if (!SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) rt_fatal("audren: SetWaitableTimer failed (error %lu)", GetLastError());
-    WaitForSingleObject(timer, INFINITE);
-}
-
-static DWORD WINAPI render_thread(void *p) {
+static void render_thread(void *p) {
     AudioRenderer *r = p;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
-    if (!timer) rt_fatal("audren: CreateWaitableTimerExW failed (error %lu)", GetLastError());
+    plat_thread_priority(PLAT_PRIO_HIGHEST);
     const uint64_t frame_ns = (uint64_t)r->param.sample_count * 1000000000ull / (uint64_t)r->param.sample_rate;
     const double frame = (double)r->param.sample_count / r->param.sample_rate;
+    // When the device pulls a period (1024 samples on PipeWire, 4-5 frames) the ring drops below its target
+    // and the frames would otherwise render back to back. On hardware the DSP renders one frame every 5 ms and
+    // the game's audio thread works in between; AUX effects need that time to fill the return ring, or mix_aux
+    // reads stale samples and the frame clicks at its seams. Device-paced frames stay at least 4/5 of a frame
+    // apart, which still refills a period well before the device drains it. Linux only: on Windows SDL pulls
+    // 480-sample periods, and a sink dump (TOTK_AUDIO_DUMP) of the bursts there showed no more seam spikes than
+    // chance, so a wait on this thread buys nothing.
 #ifdef __linux__
     const uint64_t gap_ns = frame_ns * 4 / 5;
 #else
     const uint64_t gap_ns = 0;
 #endif
     uint64_t next = kern_now_ns(), last = 0;
-    while (InterlockedCompareExchange(&r->running, 0, 0)) {
+    while (plat_cas32(&r->running, 0, 0)) {
         uint64_t now = kern_now_ns();
         int64_t pace = audio_mixer_pace_ns(r, now);
         if (pace > 0) {
-            wait_ns(timer, (uint64_t)pace);
+            plat_wait_ns((uint64_t)pace);
             continue;
         }
         if (pace == 0 && last && now - last < gap_ns) {
-            wait_ns(timer, gap_ns - (now - last));
+            plat_wait_ns(gap_ns - (now - last));
             continue;
         }
         if (pace == 0) {
             next = now + frame_ns;   // where the timer goes on if the device stops pacing
         } else {
-            if (next > now) wait_ns(timer, next - now);
+            if (next > now) plat_wait_ns(next - now);
             else if (now - next > 100000000ull) next = now;   // fell far behind (debugger, sleep): resynchronise
             next += frame_ns;
         }
         last = kern_now_ns();
-        AcquireSRWLockExclusive(&r->lock);
+        plat_mutex_lock(&r->lock);
         if (r->state == 0) {
             voices_prepare(r);
             audio_mixer_render(r, frame);
-            for (int i = 0; i < r->param.voice_count; i++) advance_voice(r, &r->voices[i], frame);
+            for (int i = 0; i < r->param.voice_count; i++) advance_voice(r, &r->voices[i]);
             r->elapsed_frames++;
             uint64_t given = r->stop_released + r->empty_played + r->flushed;
             if ((rt_trace & RT_TRACE_IPC) && given != r->logged_released && r->elapsed_frames % 1000 == 0) {
@@ -402,11 +399,9 @@ static DWORD WINAPI render_thread(void *p) {
                        (unsigned long long)r->flushed);
             }
         }
-        ReleaseSRWLockExclusive(&r->lock);
+        plat_mutex_unlock(&r->lock);
         kern_event_signal(r->event);
     }
-    CloseHandle(timer);
-    return 0;
 }
 
 // ---- IAudioRenderer
@@ -438,16 +433,16 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
         return;
     }
     case 5:   // Start
-        AcquireSRWLockExclusive(&r->lock);
+        plat_mutex_lock(&r->lock);
         r->state = 0;
         audio_mixer_set_running(r, 1);
-        ReleaseSRWLockExclusive(&r->lock);
+        plat_mutex_unlock(&r->lock);
         return;
     case 6:   // Stop
-        AcquireSRWLockExclusive(&r->lock);
+        plat_mutex_lock(&r->lock);
         r->state = 1;
         audio_mixer_set_running(r, 0);
-        ReleaseSRWLockExclusive(&r->lock);
+        plat_mutex_unlock(&r->lock);
         return;
     case 7: rs->copy[rs->ncopy++] = kern_event_readable(r->event); return;   // QuerySystemEvent
     case 8: r->time_limit = IPC_ARG(rq, uint32_t, 0); return;                // SetRenderingTimeLimit
@@ -458,12 +453,11 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
 
 static void renderer_close(void *p) {
     AudioRenderer *r = p;
-    InterlockedExchange(&r->running, 0);
+    plat_xchg32(&r->running, 0);
     int away = kern_core_away();
-    WaitForSingleObject(r->thread, INFINITE);
+    plat_thread_join(r->thread);
     kern_core_back(&away);
-    CloseHandle(r->thread);
-    InterlockedDecrement(&g_live);
+    plat_dec32(&g_live);
     audio_mixer_close(r);
     kern_handle_close(r->event);
     rt_log("audren: renderer closed after %llu frames", (unsigned long long)r->elapsed_frames);
@@ -482,9 +476,9 @@ void audren_manager_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs
         AudioRenderer *r = renderer_new(&p);
         r->running = 1;
         audio_mixer_open(r);
-        r->thread = CreateThread(NULL, 0, render_thread, r, 0, NULL);
-        if (!r->thread) rt_fatal("audren: render thread CreateThread failed (error %lu)", GetLastError());
-        InterlockedIncrement(&g_live);
+        r->thread = plat_thread_new(render_thread, r, "audren");
+        if (!r->thread) rt_fatal("audren: cannot start the render thread");
+        plat_inc32(&g_live);
         rt_log("audren: renderer open %d Hz x%d, mix buffers %d, voices %d, effects %d, submixes %d, sinks %d, "
                "splitters %d/%d, REV%d, work buffer %#llx+%#llx",
                p.sample_rate, p.sample_count, p.mix_buffer_count, p.voice_count, p.effect_count, p.submix_count,

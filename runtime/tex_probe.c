@@ -7,11 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "os.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "tex.h"
 #include "vk.h"
+#include "platform/platform.h"
 
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static uint8_t rnd8(void) {
@@ -318,7 +318,9 @@ static void copy_wait(VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDeviceSize 
 }
 
 // A CPU-visible pool over the guest heap: GPU writes land in guest memory, CPU writes are read by the GPU, write watch
-// reports the CPU writes and the explicit ones.
+// reports the CPU writes and the explicit ones. GPU writes are noted and reported as the replay does
+// (vk_mem_gpu_pending, vk_gpu_written at the fence), and a GPU read follows vk_mem_shadow_sync as a submit does: with
+// shadow storage that is what moves the bytes; with an import they are already in place.
 static int test_import(pool_t *pool) {
     VkCtx *c = vk_ctx();
     uint8_t *m = pool->mem;
@@ -338,7 +340,9 @@ static int test_import(pool_t *pool) {
     vmaFlushAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
     vk_mem_resolve(a + 0x1000, 0x20000, &sp);
     mem_written_pages(a, pool->size, pages, 64);
+    vk_mem_gpu_pending(a + 0x1000, 0x20000);
     copy_wait(sb, 0, sp.buffer, sp.offset, 0x20000);
+    vk_gpu_written(a + 0x1000, 0x20000);
     GCHECK(!memcmp(m + 0x1000, s, 0x20000), "GPU copy into the imported heap range differs from the source");
     n = mem_written_pages(a, pool->size, pages, 64);
     g_gpu_seen = n;
@@ -347,10 +351,11 @@ static int test_import(pool_t *pool) {
 
     // CPU writes: reported exactly, and the GPU reads them through the same buffer
     for (int i = 0; i < 0x4000; i++) m[0x30000 + i] = rnd8();
-    n = mem_written_pages(a, pool->size, pages, 64);
+    n = mem_written_peek(a, pool->size, pages, 64);
     GCHECK(n == 4 && pages[0] == a + 0x30000 && pages[3] == a + 0x33000, "CPU writes to 4 pages: %llu reported",
            (unsigned long long)n);
     vk_mem_resolve(a + 0x30000, 0x4000, &sp);
+    vk_mem_shadow_sync(0);
     copy_wait(sp.buffer, sp.offset, sb, 0, 0x4000);
     vmaInvalidateAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
     GCHECK(!memcmp(s, m + 0x30000, 0x4000), "GPU read of CPU-written heap differs");
@@ -367,38 +372,43 @@ static int test_import(pool_t *pool) {
     GCHECK(vk_mem_changed(RT_KERNEL_BASE, 0x1000, 0, &g3) == -1, "the kernel region is reported as tracked");
     printf("probe-vkmem: write watch: CPU writes reported page-exact; generations see CPU and explicit writes\n");
     g_gpu_checks += 7;
+    int ah = vk_ahead_selftest(a, pool->size);
+    GCHECK(!ah, "sync-ahead check self test failed at check %d", ah);
+    printf("probe-vkmem: sync-ahead check: a write after the frame wait into the read set is flagged, one before it is not\n");
+    g_gpu_checks++;
+    int aw = vk_mem_ahead_selftest();
+    GCHECK(!aw, "sync-ahead pending-write list self test failed at check %d", aw);
+    printf("probe-vkmem: sync-ahead in place: the pending-write list names the newest writer below a bound, prunes at "
+           "completion and joins when full\n");
+    g_gpu_checks++;
     return 0;
 }
 
 // ReadFile into a watched page, buffered and unbuffered: timed, and whether write watch saw the kernel's write.
 static int test_readfile(uint8_t *dst) {
-    char dir[MAX_PATH], path[MAX_PATH];
-    GCHECK(GetTempPathA(MAX_PATH, dir) && GetTempFileNameA(dir, "tvk", 0, path), "temp file name");
+    char dir[PLAT_PATH_MAX], path[PLAT_PATH_MAX + 64];
+    GCHECK(plat_temp_dir(dir, sizeof dir), "temp directory");
+    snprintf(path, sizeof path, "%s/tvk-%u.tmp", dir, plat_process_id());
     static uint8_t data[0x2000];
     for (size_t i = 0; i < sizeof data; i++) data[i] = rnd8();
-    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
-    DWORD got = 0;
-    GCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, data, sizeof data, &got, NULL) && got == sizeof data, "temp file write");
-    CloseHandle(h);
-    LARGE_INTEGER f, t0, t1;
-    QueryPerformanceFrequency(&f);
+    GCHECK(plat_file_write(path, data, sizeof data), "temp file write");
     for (int k = 0; k < 2; k++) {
         uint8_t *p = dst + (size_t)k * 0x2000;
         uint64_t pages[8];
-        h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, k ? FILE_FLAG_NO_BUFFERING : 0, NULL);
-        GCHECK(h != INVALID_HANDLE_VALUE, "temp file open");
+        PlatFile *h = k ? plat_file_open_unbuffered(path) : plat_file_open(path);
+        GCHECK(h, "temp file open");
         mem_written_pages((uintptr_t)p, 0x2000, pages, 8);
-        QueryPerformanceCounter(&t0);
-        BOOL ok = ReadFile(h, p, 0x2000, &got, NULL);
-        QueryPerformanceCounter(&t1);
-        CloseHandle(h);
-        GCHECK(ok && got == 0x2000 && !memcmp(p, data, sizeof data), "ReadFile (%s) result", k ? "unbuffered" : "buffered");
+        uint64_t t0 = plat_now_ns();
+        int64_t got = plat_file_pread(h, p, 0x2000, 0);
+        uint64_t t1 = plat_now_ns();
+        plat_file_close(h);
+        GCHECK(got == 0x2000 && !memcmp(p, data, sizeof data), "ReadFile (%s) result", k ? "unbuffered" : "buffered");
         g_rf_seen[k] = mem_written_pages((uintptr_t)p, 0x2000, pages, 8);
-        g_rf_us[k] = (uint64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
+        g_rf_us[k] = (t1 - t0) / 1000;
         printf("probe-vkmem: ReadFile %s of 8 KiB into a watched page: %llu us, write watch saw %llu of 2 pages\n",
                k ? "unbuffered" : "buffered", (unsigned long long)g_rf_us[k], (unsigned long long)g_rf_seen[k]);
     }
-    DeleteFileA(path);
+    plat_file_delete(path);
     g_gpu_checks += 2;
     return 0;
 }
@@ -452,6 +462,7 @@ static int test_virtual(pool_t *phys, pool_t *virt) {
 static tex_t make_tex(pool_t *pool, uint64_t off, int format, uint32_t w, uint32_t h, uint32_t levels, uint64_t serial) {
     tex_t t;
     memset(&t, 0, sizeof t);
+    t.pool_flags = (uint16_t)pool->flags;
     t.magic = MAGIC('T', 'E', 'X', 0);
     t.d.target = 1, t.d.format = format, t.d.width = w, t.d.height = h, t.d.depth = 1, t.d.levels = levels;
     nvn_tex_layout(&t.d, &t.L);
@@ -528,14 +539,21 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     vk_write_texels(&g, NULL, &all, gl[0], 256, 256 * 64);
     if (read_back(&g, 0, gl, 0, "physical-pool RGBA8 WriteTexels")) return 1;
 
-    // a slot of a finalized texture follows the live texture at the same storage (MNG hle_nvn.c)
+    // a slot of a finalized texture follows the live texture of its texel format at the same storage (MNG hle_nvn.c);
+    // a live texture of another format there holds another texture's texels and leaves the slot alone
+    // (vk_texture.c slot_resolve)
     vk_texture_register(5, &b, NULL);
     vk_texture_release(&b);
-    tex_t b2 = make_tex(tpool, 0x40000, 0x25, 16, 12, 1, 4);
+    tex_t b2 = make_tex(tpool, 0x40000, 0x42, 16, 12, 1, 4);
     const VkTexImage *live = vk_texture_get(&b2);
     VkImage live_img = live ? live->image : VK_NULL_HANDLE;
     const VkTexImage *slot = vk_texture_by_id(5, NULL, NULL);
     GCHECK(live && slot && slot->image == live_img, "slot 5 does not follow the live texture at its storage");
+    tex_t b3 = make_tex(tpool, 0x40000, 0x25, 32, 32, 1, 5);
+    const VkTexImage *other = vk_texture_get(&b3);
+    slot = vk_texture_by_id(5, NULL, NULL);
+    GCHECK(other && slot && slot->image == live_img, "slot 5 follows a live texture of another format at its storage");
+    vk_texture_release(&b3);
     samp_par sp;
     memset(&sp, 0, sizeof sp);
     sp.minf = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR, sp.magf = NVN_MAG_FILTER_LINEAR, sp.ws = sp.wt = sp.wr = NVN_WRAP_MODE_REPEAT;
@@ -543,7 +561,7 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     vk_sampler_register(0, &sp);
     VkSampler s0 = vk_sampler_by_id(0), s1 = vk_sampler_for(&sp);
     GCHECK(s0 && s0 == s1 && !vk_sampler_by_id(1), "sampler slots");
-    g_gpu_checks += 7;
+    g_gpu_checks += 8;
     vk_texture_release(&t), vk_texture_release(&b2), vk_texture_release(&g);
     for (int i = 0; i < 4; i++) free(lin[i]), free(bl[i]);
     free(gl[0]);

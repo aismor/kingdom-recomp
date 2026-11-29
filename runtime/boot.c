@@ -3,13 +3,13 @@
 // da35b83 (MIT, Copyright (c) 2026 Peiikai).
 // The boot driver: the guest main thread runs the game's own nn::init::Start
 // with three host callbacks, the second of which runs DT_INIT of main, subsdk0 and sdk; Start then calls nnMain.
-// --boot checks two checkpoints on the way and ends at the first nvnBootstrapLoader call:
-//   SetFocusHandlingMode   called from main+0xe7a954 (1.4.3: +0xbdb48c) in nnMain, every module's constructor flag
-//                          reads 2
-//   nvnBootstrapLoader     called from main+0xe7eb2c (1.4.3: +0xbe0360) in the graphics bring-up; logs the run
-//                          statistics, exits 0
+// --boot checks two checkpoints on the way and ends at the first nvnBootstrapLoader call, at the return address of
+// each in main (1.1.0, 1.2.1, 1.4.3):
+//   SetFocusHandlingMode   main+0xeb8c14 (1.2.1: +0xe7a954, 1.4.3: +0xbdb48c) in nnMain, every module's constructor
+//                          flag reads 2
+//   nvnBootstrapLoader     main+0xebcdec (1.2.1: +0xe7eb2c, 1.4.3: +0xbe0360) in the graphics bring-up; logs the
+//                          run statistics, exits 0
 // With --seconds S the run continues past that call; rt_frame_presented ends it once the world clock passed S.
-#include "os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,24 +18,31 @@
 #include "cheats.h"
 #include "fs.h"
 #include "gfx.h"
+#include "loadwin.h"
+#include "mods.h"
 #include "nvn_api.h"
+#include "platform/platform.h"
 #include "vk.h"
+#include "gameplay_tweaks.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
-// main: return addresses of nnMain's SetFocusHandlingMode call (1.2.1 from this port's analysis of main; 1.4.3 from
-// MacNativeGames' scripts/verify_boot.py) and of the first nvnBootstrapLoader call, per game version.
-#define CHECKPOINT_RET (RT_V143 ? 0xbdb48cull : 0xe7a954ull)
-#define NVN_RET (RT_V143 ? 0xbe0360ull : 0xe7eb2cull)
+// main: return addresses of nnMain's SetFocusHandlingMode call (1.1.0 and 1.2.1 from this port's analysis of main;
+// 1.4.3 from MacNativeGames' scripts/verify_boot.py) and of the first nvnBootstrapLoader call, per game version.
+#define CHECKPOINT_RET (RT_V143 ? 0xbdb48cull : RT_V110 ? 0xeb8c14ull : 0xe7a954ull)
+#define NVN_RET (RT_V143 ? 0xbe0360ull : RT_V110 ? 0xebcdecull : 0xe7eb2cull)
 #define CTOR_DONE 2                      // a module's constructor flag after its DT_INIT ran the init_array
+#define CTOR_WAITING 1                   // after a DT_INIT that musl deferred (sdk's, called before main's)
 
-// The init_array sizes (1.2.1: counted in the modules; 1.4.3: DT_INIT_ARRAYSZ); MacNativeGames' boot check expects
-// the same.
+// The init_array sizes (1.1.0 and 1.2.1: counted in the modules; 1.4.3: DT_INIT_ARRAYSZ); MacNativeGames' boot check
+// expects the same. The three tables carry the same rows, so cb_module_inits walks them by the size of one.
 typedef struct { const char *name; uint64_t entries; } InitCount;
+static const InitCount inits_110[] = {{"main", 10668}, {"subsdk0", 45}, {"sdk", 116}};
 static const InitCount inits_121[] = {{"main", 10673}, {"subsdk0", 45}, {"sdk", 116}};
 static const InitCount inits_143[] = {{"main", 10717}, {"subsdk0", 45}, {"sdk", 83}};
-#define expected_inits (RT_V143 ? inits_143 : inits_121)
+#define expected_inits (RT_V143 ? inits_143 : RT_V110 ? inits_110 : inits_121)
 
-static volatile LONG inits_done, checkpoint_seen;
+static volatile int32_t inits_done, checkpoint_seen;
+static int sdk_first;   // a mod plugin ran: sdk's DT_INIT came first (cb_module_inits)
 uint64_t rt_guest_start_ns;
 
 static const RtLoaded *module_named(const char *name) {
@@ -72,21 +79,34 @@ static void cb_loader_ready(Cpu *c) {
 // DT_INIT registers the module with musl (__nnmusl_init_dso) and runs its init_array; the constructor flag reads 2
 // afterwards (MacNativeGames loader.c:458-462).
 static void cb_module_inits(Cpu *c) {
-    if (InterlockedCompareExchange(&inits_done, 0, 0)) rt_fatal("boot: module constructors requested twice");
+    if (plat_cas32(&inits_done, 0, 0)) rt_fatal("boot: module constructors requested twice");
+    if (rt_config()->plugin_init) plugin_init_run(c, module_named("sdk"));   // the plugin service run ends there
+    // A mod plugin's init runs after sdk's and before the game's (plugin_init.c plugins_start): sdk's DT_INIT then
+    // comes first, as on the Switch; without a plugin the order stays main, subsdk0, sdk. Called first, sdk's DT_INIT
+    // only registers sdk with its own musl (__nnmusl_init_dso returns 1: deferred), and main's DT_INIT then finishes
+    // sdk from musl's list of waiting modules (the log shows sdk's RELRO protected and 44 pages of sdk's data written
+    // during it on 1.4.3): sdk's flag stays 1 and its DT_INIT is not called again (a second call would protect its
+    // locked RELRO again, and the SDK aborts).
+    sdk_first = plugins_start(c, module_named("sdk"));
     for (unsigned k = 0; k < sizeof inits_121 / sizeof *inits_121; k++) {
         const RtLoaded *m = module_named(expected_inits[k].name);
         uint64_t entries = m->init_array_size / 8;
         if (!m->init) rt_fatal("boot: %s has no DT_INIT", m->name);
-        rt_log("boot: ENTER %s DT_INIT (%llu init_array entries)", m->name, (unsigned long long)entries);
-        rt_call(c, m->init, 0);
+        int deferred = sdk_first && m == module_named("sdk");
+        if (!deferred) {
+            rt_log("boot: ENTER %s DT_INIT (%llu init_array entries)", m->name, (unsigned long long)entries);
+            rt_call(c, m->init, 0);
+        }
         uint32_t state = ctor_state(m);
         rt_logf("boot: DT_INIT %s state=%u (%llu)\n", m->name, state, (unsigned long long)entries);
-        if (state != CTOR_DONE) rt_fatal("boot: %s DT_INIT left its constructor flag at %u, not 2", m->name, state);
+        if (state != (deferred ? CTOR_WAITING : CTOR_DONE))
+            rt_fatal("boot: %s DT_INIT left its constructor flag at %u, not %d", m->name, state,
+                     deferred ? CTOR_WAITING : CTOR_DONE);
         if (entries != expected_inits[k].entries)
             rt_fatal("boot: %s has %llu init_array entries, this game version has %llu", m->name, (unsigned long long)entries,
                      (unsigned long long)expected_inits[k].entries);
     }
-    InterlockedExchange(&inits_done, 1);
+    plat_xchg32(&inits_done, 1);
 }
 
 static void cb_module_finis(Cpu *c) {
@@ -97,8 +117,11 @@ static void cb_module_finis(Cpu *c) {
 // ---- checkpoints (host.h)
 static void stats_line(void) {
     RtStats s = rt_stats();
-    rt_logf("boot: passed (%llu SVCs, %llu threads, %llu host calls)\n", (unsigned long long)s.svcs,
-           (unsigned long long)s.threads, (unsigned long long)s.host_calls);
+    if (rt_trace & (RT_TRACE_HOSTCALL | RT_TRACE_HOSTCOUNT))   // counted only then (hostfn.c hostfn_entry)
+        rt_logf("boot: passed (%llu SVCs, %llu threads, %llu host calls)\n", (unsigned long long)s.svcs,
+                (unsigned long long)s.threads, (unsigned long long)s.host_calls);
+    else
+        rt_logf("boot: passed (%llu SVCs, %llu threads)\n", (unsigned long long)s.svcs, (unsigned long long)s.threads);
 }
 
 void rt_boot_event(const char *what, Cpu *c, const char *detail) {
@@ -110,12 +133,13 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         if (ret != main_mod->base + CHECKPOINT_RET)
             rt_fatal("boot: checkpoint %s reached from %s, expected main+%#llx", detail, at,
                      (unsigned long long)CHECKPOINT_RET);
-        if (!InterlockedCompareExchange(&inits_done, 0, 0)) rt_fatal("boot: checkpoint %s before DT_INIT", detail);
-        for (int i = 0; i < ldr_count(); i++)
-            if (ctor_state(ldr_module(i)) != CTOR_DONE)
+        if (!plat_cas32(&inits_done, 0, 0)) rt_fatal("boot: checkpoint %s before DT_INIT", detail);
+        for (int i = 0; i < ldr_count(); i++)   // a plugin's init does not run at play time (plugin_init.c)
+            if (!ldr_module(i)->plugin && ctor_state(ldr_module(i)) != CTOR_DONE &&
+                !(sdk_first && !strcmp(ldr_module(i)->name, "sdk") && ctor_state(ldr_module(i)) == CTOR_WAITING))
                 rt_fatal("boot: checkpoint %s: %s constructor flag reads %u", detail, ldr_module(i)->name,
                          ctor_state(ldr_module(i)));
-        InterlockedExchange(&checkpoint_seen, 1);
+        plat_xchg32(&checkpoint_seen, 1);
         rt_logf("boot: checkpoint %s from main+%#llx\n", detail, (unsigned long long)(ret - main_mod->base));
         return;
     }
@@ -123,7 +147,7 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         if (ret != main_mod->base + NVN_RET)
             rt_fatal("boot: first NVN call %s(\"%s\") from %s, expected main+%#llx", "nvnBootstrapLoader", detail, at,
                      (unsigned long long)NVN_RET);
-        if (!InterlockedCompareExchange(&checkpoint_seen, 0, 0))
+        if (!plat_cas32(&checkpoint_seen, 0, 0))
             rt_fatal("boot: first NVN call before the SetFocusHandlingMode checkpoint");
         rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from main+%#llx\n", detail,
                (unsigned long long)(ret - main_mod->base));
@@ -132,7 +156,7 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         stats_line();
         fflush(stdout);
         fflush(stderr);
-        _exit(0);   // other guest threads are still running; nothing of theirs needs an orderly end
+        plat_exit(0);   // other guest threads are still running; nothing of theirs needs an orderly end
     }
     rt_fatal("boot: unknown boot event %s (%s) from %s", what, detail ? detail : "", at);
 }
@@ -242,7 +266,7 @@ static void series_shot(const tex_t *t, uint64_t n) {
             step = (unsigned long long)(ws * 1e6), next = lo;
         else if (!e || sscanf(e, "%llu-%llu:%llu", &lo, &hi, &step) != 3 || !step) hi = 0;
         dir = cfg_get("TOTK_SHOTS_DIR") ? cfg_get("TOTK_SHOTS_DIR") : ".";
-        if (hi) CreateDirectoryA(dir, NULL);
+        if (hi) plat_file_mkdir_p(dir);
         parsed = 1;
     }
     if (world) {   // the first present at or after each step of the world clock
@@ -276,7 +300,7 @@ static void series_shot(const tex_t *t, uint64_t n) {
             for (int c = 0; c < 4; c++) o[c] = (uint8_t)(sum[bgra && c != 3 ? 2 - c : c] / k);
             o[3] = 255;
         }
-    char path[MAX_PATH];
+    char path[PLAT_PATH_MAX];
     snprintf(path, sizeof path, "%s/f%05llu.png", dir, (unsigned long long)n);
     rt_write_png(path, out, ow, oh);
     free(out);
@@ -299,13 +323,15 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
            (unsigned long long)g.validation_errors, (unsigned long long)g.shader_failures,
            (unsigned long long)g.draws_skipped);
     stats_line();
+    fs_failed_summary();
     fflush(stdout);
     fflush(stderr);
     fs_save_flush();
     vk_pipeline_save();   // no-op without the Vulkan back end
+    playtime_save();
     prof_write();
     fflush(stderr);
-    _exit(0);
+    plat_exit(0);
 }
 
 // ---- steps 9-14
@@ -322,46 +348,59 @@ static void guest_main(Cpu *c) {
     rt_fatal("boot: nn::init::Start returned");
 }
 
-static DWORD WINAPI prewarm_main(void *arg) {
+static void prewarm_main(void *arg) {
     (void)arg;
     vk_pipeline_prewarm();
     const char *prep = cfg_get("TOTK_TEST_PREPARE_SHADERS");   // Task 2.3 test hook; Task 2.6 builds the preparation
     if (prep && !strcmp(prep, "1")) {
-        int cpus = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        int cpus = (int)plat_cpu_usable();
         gfx_shader_prepare_recorded(cpus, cpus / 2 > 16 ? 16 : cpus / 2 < 1 ? 1 : cpus / 2);
     }
-    return 0;
+    return;
+}
+
+// --plugin-init DIR: the modules load and nn::init::Start runs as at boot, and its module-init callback runs sdk's
+// DT_INIT and each plugin's instead of the game's constructors, writes the record and exits (plugin_init.c). No game
+// constructor, nnMain, shader prewarm, graphics or audio runs.
+void rt_boot_plugin_init(void) {
+    check_npdm();
+    plugin_init_setup();
+    ldr_load(rt_config()->exefs);
+    rt_patches_init();   // the generated code reads the patch page
+    cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
+    cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
+    cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
+    hostfn_seal();
+    rt_guest_start_ns = kern_now_ns();
+    kern_run_on_guest_main(guest_main);
+    rt_fatal("boot: the guest main thread ended");
 }
 
 void rt_boot(void) {
     check_npdm();
     if (!rt_config()->shot) vk_pipeline_async_enable();   // a --shot image must not depend on build timing
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
-    HANDLE warm = CreateThread(NULL, 0, prewarm_main, NULL, 0, NULL);
+    PlatThread *warm = plat_thread_new(prewarm_main, NULL, "prewarm");
+    plugins_setup();   // a mod plugin's environment (plugin_init.c), before its imports bind
     ldr_load(rt_config()->exefs);
     rt_patches_init();
-    cheats_init();
+    mods_exefs_switch();   // after the patch sets' settings: an enabled mod's ExeFS patches on
     frame_step_init();
+    gameplay_tweaks_init();
     res_init();
+    cheats_init();   // after the patch sets: a cheat's set follows its setting
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
     hostfn_seal();
-    ULONGLONG held = GetTickCount64();
-    if (warm) WaitForSingleObject(warm, INFINITE), CloseHandle(warm);
+    lw_end(LW_START);
+    uint64_t held = plat_now_ms();
+    if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();
-    held = GetTickCount64() - held;
-#ifdef _WIN32
-    FILETIME created, x0, x1, x2, now;
-    GetProcessTimes(GetCurrentProcess(), &created, &x0, &x1, &x2);
-    GetSystemTimeAsFileTime(&now);
-    ULARGE_INTEGER c = {.LowPart = created.dwLowDateTime, .HighPart = created.dwHighDateTime},
-                   n = {.LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime};
+    held = plat_now_ms() - held;
+    lw_begin(LW_GAME);   // to the game window (gfx_window_win.c window_main, lw_game_window)
     rt_log("boot: guest starts %llu ms after process start (%llu ms of it waiting for the prewarm)",
-           (unsigned long long)((n.QuadPart - c.QuadPart) / 10000), (unsigned long long)held);
-#else
-    rt_log("boot: guest starting (%llu ms waiting for the prewarm)", (unsigned long long)held);
-#endif
+           (unsigned long long)(plat_process_uptime_ns() / 1000000), (unsigned long long)held);
     rt_guest_start_ns = kern_now_ns();
     kern_run_on_guest_main(guest_main);
     rt_fatal("boot: the guest main thread ended");

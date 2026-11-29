@@ -2,9 +2,9 @@
 // Host functions at synthetic guest addresses: the HOST_OVERRIDE / HOST_OBSERVER
 // linker tables, the registry behind them, and the calls between host and guest (rt_call, rt_original).
 //
-// Every registered function dispatches through hostfn_entry, which counts the call, traces the first one
-// (TOTK_TRACE=host) and tail-calls the real function. The registry is fixed by hostfn_seal, which builds the dispatch
-// table; guest threads start after that, so lookups need no lock.
+// Every registered function dispatches through hostfn_entry, which counts the call (only while hostfn_count is on or
+// under TOTK_TRACE=host), traces the first one (TOTK_TRACE=host) and tail-calls the real function. The registry is
+// fixed by hostfn_seal, which builds the dispatch table; guest threads start after that, so lookups need no lock.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,14 +21,14 @@ __attribute__((section(".ovr$z"), used)) static const RtHostEntry ovr_stop[1];
 __attribute__((section(".obs$a"), used)) static const RtHostEntry obs_start[1];
 __attribute__((section(".obs$z"), used)) static const RtHostEntry obs_stop[1];
 #else
-// ELF: the linker defines __start_<section> and __stop_<section> around rt_ovr and rt_obs (host.h); weak, so a build
-// without entries of one kind links with an empty table.
-extern const RtHostEntry __start_rt_ovr[] __attribute__((weak)), __stop_rt_ovr[] __attribute__((weak));
-extern const RtHostEntry __start_rt_obs[] __attribute__((weak)), __stop_rt_obs[] __attribute__((weak));
-#define ovr_start __start_rt_ovr
-#define ovr_stop __stop_rt_ovr
-#define obs_start __start_rt_obs
-#define obs_stop __stop_rt_obs
+// ELF: the linker defines __start_<section> and __stop_<section> around a section named like a C identifier. Weak: a
+// build without observers has no such section, and both bounds are then NULL.
+extern const RtHostEntry __start_totk_ovr[] __attribute__((weak)), __stop_totk_ovr[] __attribute__((weak));
+extern const RtHostEntry __start_totk_obs[] __attribute__((weak)), __stop_totk_obs[] __attribute__((weak));
+#define ovr_start __start_totk_ovr
+#define ovr_stop __stop_totk_ovr
+#define obs_start __start_totk_obs
+#define obs_stop __stop_totk_obs
 #endif
 
 typedef struct {
@@ -44,17 +44,20 @@ static RtHostEntry added[MAX_ADDED];
 static int nadded;
 static int sealed;
 
-// One counter per calling thread avoids bouncing the read-mostly host-function slots' cache lines on every call.
-#define MAX_CALL_COUNTERS 4096
-typedef struct { _Alignas(64) uint64_t n; } CallCounter;
-static CallCounter call_counters[MAX_CALL_COUNTERS];
-static uint32_t ncall_counters;
-static uint64_t shared_calls;
-static _Thread_local uint64_t *thread_calls;
+// The call count (hostfn_calls): one counter per calling thread, each on its own cache line, written only by that
+// thread. A locked add on a per-function counter beside the read-mostly slot fields made the game threads share and
+// bounce those lines on every host call (1.4.3 town: about 1% of the game threads' time in hostfn_entry). Only the
+// probes and TOTK_TRACE=host read it, so a game run does not count: hostfn_entry tests one rt_trace word for both.
+#define MAX_COUNTERS 4096
+typedef struct { _Alignas(64) uint64_t n; } Counter;
+static Counter counters[MAX_COUNTERS];
+static uint32_t ncounters;
+static uint64_t shared_calls;   // the threads past MAX_COUNTERS, counted with an atomic add
+static __thread uint64_t *thread_calls;
 
-__attribute__((noinline)) static uint64_t *call_counter_new(void) {
-    uint32_t i = __atomic_fetch_add(&ncall_counters, 1, __ATOMIC_RELAXED);
-    return thread_calls = i < MAX_CALL_COUNTERS ? &call_counters[i].n : &shared_calls;
+__attribute__((noinline)) static uint64_t *counter_new(void) {
+    uint32_t i = __atomic_fetch_add(&ncounters, 1, __ATOMIC_RELAXED);
+    return thread_calls = i < MAX_COUNTERS ? &counters[i].n : &shared_calls;
 }
 
 static GuestFn table_find(const RtHostEntry *start, const RtHostEntry *stop, const char *name) {
@@ -134,7 +137,7 @@ __attribute__((noinline, noreturn, cold)) static void bad_entry(Cpu *c) {
 }
 
 // kern_host_track: the call counted in the thread's host depth. Not a tail call, so the host stack holds this frame
-// while fn runs; longjmp out of fn (ExitThread) leaves the depth raised on a thread that ends.
+// while fn runs; the jump out of fn (ExitThread) leaves the depth raised on a thread that ends.
 __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
     void *t = c->thread;
     int *d = kern_host_depth(t);
@@ -155,18 +158,28 @@ __attribute__((noinline)) static void hostfn_blocking(Cpu *c, GuestFn fn) {
     kern_core_back(&away);
 }
 
+void hostfn_count(int on) {
+    if (on) __atomic_fetch_or(&rt_trace, RT_TRACE_HOSTCOUNT, __ATOMIC_RELAXED);
+    else __atomic_fetch_and(&rt_trace, ~(unsigned)RT_TRACE_HOSTCOUNT, __ATOMIC_RELAXED);
+}
+
+// The counted path of hostfn_entry: the call count, and under TOTK_TRACE=host the first call of each function.
+__attribute__((noinline, cold)) static void hostfn_watch(Cpu *c, Slot *s) {
+    uint64_t *k = thread_calls;
+    if (__builtin_expect(!k, 0)) k = counter_new();
+    if (__builtin_expect(k == &shared_calls, 0)) __atomic_fetch_add(k, 1, __ATOMIC_RELAXED);
+    else __atomic_store_n(k, *k + 1, __ATOMIC_RELAXED);
+    if ((rt_trace & RT_TRACE_HOSTCALL) && !__atomic_fetch_add(&s->calls, 1, __ATOMIC_RELAXED)) {
+        char lr[96];
+        rt_log("host call %s from %s", s->name, ldr_describe(c->x[30] - 4, lr, sizeof lr));
+    }
+}
+
 static void hostfn_entry(Cpu *c) {
     uint64_t i = (c->pc - RT_HOSTFN_BASE) >> 4;
     if (__builtin_expect((c->pc & 15) || i >= (uint64_t)nslots, 0)) bad_entry(c);
     Slot *s = &slots[i];
-    uint64_t *calls = thread_calls;
-    if (__builtin_expect(!calls, 0)) calls = call_counter_new();
-    if (__builtin_expect(calls == &shared_calls, 0)) __atomic_fetch_add(calls, 1, __ATOMIC_RELAXED);
-    else __atomic_store_n(calls, *calls + 1, __ATOMIC_RELAXED);
-    if (__builtin_expect(rt_trace & RT_TRACE_HOSTCALL, 0) && !__atomic_fetch_add(&s->calls, 1, __ATOMIC_RELAXED)) {
-        char lr[96];
-        rt_log("host call %s from %s", s->name, ldr_describe(c->x[30] - 4, lr, sizeof lr));
-    }
+    if (__builtin_expect(rt_trace & (RT_TRACE_HOSTCALL | RT_TRACE_HOSTCOUNT), 0)) hostfn_watch(c, s);
     if (s->blocking) {
         hostfn_blocking(c, s->fn);
         return;
@@ -194,10 +207,9 @@ void hostfn_seal(void) {
 }
 
 uint64_t hostfn_calls(void) {
-    uint32_t m = __atomic_load_n(&ncall_counters, __ATOMIC_RELAXED);
+    uint32_t m = __atomic_load_n(&ncounters, __ATOMIC_RELAXED);
     uint64_t n = __atomic_load_n(&shared_calls, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < m && i < MAX_CALL_COUNTERS; i++)
-        n += __atomic_load_n(&call_counters[i].n, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < m && i < MAX_COUNTERS; i++) n += __atomic_load_n(&counters[i].n, __ATOMIC_RELAXED);
     return n;
 }
 

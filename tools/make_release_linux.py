@@ -1,32 +1,29 @@
-"""Assemble the Linux release folder and pack it as an AppImage.
+"""Assemble the Linux release folder of docs/installer.md ("Linux release") and pack it as an AppImage.
 
-    python tools/make_release_linux.py --out build/release/Kingdom-Setup-linux \\
-        [--appimage build/release/Kingdom-Setup-x86_64.AppImage] [--mng build/MacNativeGames-history] [--no-gpu]
-    python tools/make_release_linux.py --out build/release/Kingdom-Setup-linux --prove
+    .venv/bin/python tools/make_release_linux.py --out build/release/Kingdom-Setup-linux \\
+        [--appimage build/release/Kingdom-Setup-x86_64.AppImage]
+    .venv/bin/python tools/make_release_linux.py --out build/release/Kingdom-Setup-linux --prove
 
-Adapted from TotK Recomp's tools/make_release_linux.py (commit 7d62cbfa85bc1a0781f215f837db0c11924d59b7, MIT).
-The same model as the Windows release (tools/make_release.py, whose download cache, unpacking and checks this reuses):
-the folder carries the setup and a toolchain, never game code; the player's machine builds the game. Everything that
-runs on the player's machine is built against the Steam Runtime 3 "sniper" SDK sysroot (glibc 2.31), so the AppImage
-and the game it builds run on SteamOS and on any distribution at least as new. Needs network access on the first run,
-tar, make, readelf, git, the .NET 10 SDK and Python 3.12+ with Pillow (the kingdom-setup container plus Pillow does).
-The folder holds:
+The same model as the Windows release (tools/make_release.py, whose download cache, unpacking and checks this reuses): the
+folder carries the setup and a toolchain, never game code; the player's machine builds the game. Everything that runs on
+the player's machine is built against the Steam Runtime 3 "sniper" SDK sysroot (glibc 2.31), so the AppImage and the
+game it builds run on SteamOS and on any distribution at least as new. Needs network access on the first run, make,
+the .NET 10 SDK and Python 3.12+ with Pillow (.venv). The folder holds:
 
     python/    python-build-standalone 3.14 (with tkinter) + the packages of tools/requirements-installer.txt; a .pth
                file puts the folder, tools/ and recomp/ on sys.path
-    llvm/      LLVM (clang, lld, llvm-ar, the clang resource headers) and llvm/sysroot: the files of the sniper SDK
+    llvm/      LLVM 23 (clang, lld, llvm-ar, the clang resource headers) and llvm/sysroot: the files of the sniper SDK
                sysroot the game's compile and link read, nothing else (recorded while building the runtime library)
-    runtime/   libtotkrt.a (build_game.py --make-runtime-lib --sysroot), the runtime headers, romfs.c, patches.c and
-               ov_zstd.c (compiled per install), totk.png (the window icon), deps/ (Vulkan headers, VMA, zstd built
-               static; SDL3, Opus and libvpx come from the sysroot)
-    bin/       totk_xlate.exe (+ .id; the runtime looks for that name on Linux too), hactool, ninja, libSDL3.so.0 (the
-               sysroot's; the game finds it beside itself)
+    runtime/   libtotkrt.a and libtotkrt-v2.a (build_game.py --make-runtime-lib --sysroot, x86-64-v3 and v2), the
+               runtime headers, the INSTALL_SIDE sources of build_game.py (compiled per install), totk.png (the window icon),
+               deps/ (Vulkan headers 1.4.363, VMA, zstd built static; SDL3, Opus and libvpx come from the sysroot)
+    bin/       totk_xlate (+ .id), hactool, ninja, libSDL3.so.0 (the sysroot's; the game finds it beside itself)
     recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION
-    AppRun, kingdom-setup.desktop, kingdom-setup.png   the AppImage entry: python/bin/python3 -m installer.gui
+    AppRun, totk-setup.desktop, totk-setup.png   the AppImage entry: python/bin/python3 -m installer.gui
 
 --appimage packs the folder with appimagetool and the static type-2 runtime (no libfuse2 on the host). --prove compiles
-the generated C and links build/release-linux-check/game/totk with the folder's tools only, then runs the probes beside
-it; it needs one game version extracted and lifted (generated/v121, else v143). The release itself needs no game data.
+the generated C and links build/release-linux-check/totk with the folder's tools only, then runs the probes beside it.
+Like tools/make_release.py, both need one game version extracted and lifted first (generated/v121, else v143).
 
 The folder contains nothing derived from the game: check_content runs over it before the script finishes, then the
 folder's own python runs a check-only installer pass and the window's --selftest.
@@ -64,16 +61,19 @@ PINS = {
     'python-linux': ('https://github.com/astral-sh/python-build-standalone/releases/download/20261026/'
                      'cpython-3.14.10%2B20261026-x86_64-unknown-linux-gnu-install_only.tar.gz',
                      '1b38024924eb7f4cf0cab45d7b871d1f1991354190fccd2625ac7529a43786e2'),
+    'tcl-linux-src': ('https://github.com/tcltk/tcl/archive/refs/tags/core-9-0-4.tar.gz',
+                      '8c01bac92a9a8ce271b63d3aa28f09cde2c6762d6719ca671cdc8aee25391234'),
+    'tk-linux-src': ('https://github.com/tcltk/tk/archive/refs/tags/core-9-0-4.tar.gz',
+                     'ab9bd89fcff2e1248b7a9c097035f817fa0725285028c95686fdb92db65bc148'),
     'ninja-linux': ('https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip',
                     '5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6'),
     'zstd-src': ('https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz',
                  'eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3'),
     'vulkan-headers-src': ('https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.tar.gz',
                            'cbaf687d3c59b9666fe080e7f8396b6b4f4d344a768ee6b337c59852f4526b68'),
-    'vma-header': ('https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/'
-                   'vk_mem_alloc.h', '8487b7995ad3b263eb73bc5b9a77d71aa69b6bef5d58a715c02d2663afd81f1a'),
-    # Pinned release assets (not "continuous": that tag is overwritten when upstream rebuilds, which breaks sha256
-    # verification until someone updates the pin on purpose). Bump the tag and hash together after testing AppImage build.
+    'vma-header': build_game.VMA_FETCH,
+    # appimagetool and the type-2 runtime from release tags, not "continuous", whose uploads change under the same
+    # URL and would stop the build at the hash check
     'appimagetool': ('https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage',
                      'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0'),
     'appimage-runtime': ('https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64',
@@ -85,13 +85,17 @@ mr.PINS.update(PINS)   # one cache (toolchain/release-dl) and one fetch for both
 LLVM_MEMBERS = [f'bin/clang-{LLVM_MAJOR}', 'bin/clang', 'bin/clang++', 'bin/lld', 'bin/ld.lld', 'bin/llvm-ar',
                 'bin/llvm-ranlib', 'bin/llvm-objcopy', 'bin/llvm-strip', f'lib/clang/{LLVM_MAJOR}/include']
 # The parts of the sniper SDK a C/C++ compile and link for x86_64 can read.
-SNIPER_MEMBERS = ['usr/include', 'usr/lib/x86_64-linux-gnu', 'usr/lib/gcc/x86_64-linux-gnu',
+SNIPER_MEMBERS = ['usr/include', 'usr/share/pkgconfig', 'usr/lib/x86_64-linux-gnu', 'usr/lib/gcc/x86_64-linux-gnu',
                   'lib/x86_64-linux-gnu', 'lib64', 'usr/share/doc/libsdl3-0', 'usr/share/doc/libopus0',
                   'usr/share/doc/libvpx6', 'usr/share/doc/libc6', 'usr/share/doc/gcc-10-base',
-                  'usr/share/doc/libvulkan1']
+                  'usr/share/doc/libvulkan1',
+                  'usr/share/doc/libxft2', 'usr/share/doc/libxrender1']
 # glibc's link libraries and their scripts (lib<name>.so, .a, _nonshared.a), and the GCC runtime pieces clang links.
 GLIBC_LIBS = ['c', 'm', 'mvec', 'dl', 'pthread', 'rt', 'util']
 GCC_LIBS = {'libgcc.a', 'libgcc_eh.a', 'libgcc_s.so', 'libstdc++.a', 'libsupc++.a'}
+# The libraries of a release link (build_game.py LINK_LIBS with --deps: Opus, libvpx and zstd static).
+RELEASE_LIBS = ['-lvulkan', '-lSDL3', '-l:libopus.a', '-l:libvpx.a', '-l:libzstd.a', '-l:libstdc++.a', '-lm',
+                '-lpthread', '-ldl']
 
 
 def run(cmd, **kw):
@@ -99,9 +103,11 @@ def run(cmd, **kw):
 
 
 def tar_extract(name, dest, members, strip=0):
-    """Extract only members (path prefixes inside the archive) of a pinned tarball with the system tar, once."""
+    """Extract only members (path prefixes inside the archive) of a pinned tarball with the system tar. The stamp holds
+    the pin's sha256 and the members, so a bumped pin or a changed member list extracts again."""
     stamp = dest / '.unpacked'
-    if stamp.is_file():
+    key = '\n'.join((mr.PINS[name][1], str(strip), *members))
+    if stamp.is_file() and stamp.read_text() == key:
         return dest
     shutil.rmtree(dest, ignore_errors=True)
     dest.mkdir(parents=True)
@@ -110,7 +116,7 @@ def tar_extract(name, dest, members, strip=0):
     run(['tar', '-xf', path, '-C', dest, f'--strip-components={strip}', '--wildcards', '--no-wildcards-match-slash',
          *members])
     print(f'{name}: unpacked in {time.time() - t0:.0f} s')
-    stamp.write_text('')
+    stamp.write_text(key)
     return dest
 
 
@@ -140,8 +146,11 @@ def full_sysroot():
     """The sniper SDK's x86_64 compile and link files in toolchain/release-work/sniper, absolute symlinks made relative
     (the SDK points some at /lib and /usr/lib, which outside its container are the host's)."""
     root = WORK / 'sniper'
-    if (root / '.relinked').is_file():
+    if (root / '.relinked').is_file() and (root / 'usr/share/doc/libxft2/copyright').is_file():
         return root
+    # Older cached SDK extractions omitted the font libraries' architecture-independent pkg-config files and the
+    # libXft and libXrender copyright files.
+    (root / '.unpacked').unlink(missing_ok=True)
     tar_extract('sniper-sdk', root, SNIPER_MEMBERS)
     for p in root.rglob('*'):
         if p.is_symlink() and os.readlink(p).startswith('/'):
@@ -162,12 +171,12 @@ def build_deps(out, llvm, sysroot):
     d = out / 'runtime' / 'deps'
     (d / 'include' / 'vma').mkdir(parents=True, exist_ok=True)
     (d / 'lib').mkdir(parents=True, exist_ok=True)
-    vk = tar_extract('vulkan-headers-src', WORK / 'vulkan-headers-src', ['Vulkan-Headers-1.4.363/include',
+    vk = tar_extract('vulkan-headers-src', WORK / 'vulkan-headers', ['Vulkan-Headers-1.4.363/include',
                                                                      'Vulkan-Headers-1.4.363/LICENSE.md'], strip=1)
     for sub in ('vulkan', 'vk_video'):
         shutil.copytree(vk / 'include' / sub, d / 'include' / sub)
     shutil.copy2(mr.fetch('vma-header'), d / 'include' / 'vma' / 'vk_mem_alloc.h')
-    zs = tar_extract('zstd-src', WORK / 'zstd-src', ['zstd-1.5.7'], strip=1)
+    zs = tar_extract('zstd-src', WORK / 'zstd', ['zstd-1.5.7'], strip=1)
     lib = zs / 'lib'
     if not (lib / 'libzstd.a').is_file():
         run(['make', '-C', lib, f'-j{os.cpu_count() or 4}', 'libzstd.a', f'CC={sysroot_cc(llvm, sysroot)}',
@@ -189,7 +198,7 @@ def build_bin(out, llvm, sysroot):
     shutil.copy2(hac / 'hactool', b / 'hactool')
     xl = WORK / 'xlate-linux'
     run([sys.executable, ROOT / 'tools' / 'build_xlate.py', '--out', xl, '--llvm', llvm, '--sysroot', sysroot])
-    shutil.copy2(xl / 'totk_xlate.exe', b / 'totk_xlate.exe')
+    shutil.copy2(xl / 'totk_xlate', b / 'totk_xlate')
     shutil.copy2(xl / 'totk_xlate.id', b / 'totk_xlate.id')
     sdl = (sysroot / 'usr' / 'lib' / 'x86_64-linux-gnu' / 'libSDL3.so.0').resolve()
     shutil.copy2(sdl, b / 'libSDL3.so.0')
@@ -198,12 +207,16 @@ def build_bin(out, llvm, sysroot):
 # ---- runtime/ ----------------------------------------------------------------------------------------------------------
 
 def runtime_lib(out, llvm, sysroot):
-    build = CHECK / 'rtlib'
-    shutil.rmtree(build, ignore_errors=True)
-    run([sys.executable, ROOT / 'tools' / 'build_game.py', '--make-runtime-lib', '--toolchain', llvm, '--sysroot', sysroot,
-         '--deps', out / 'runtime' / 'deps', '--ninja', out / 'bin' / 'ninja', '--gen', mr.runtime_gen(), '--out', build])
+    """libtotkrt.a (x86-64-v3) and libtotkrt-v2.a (x86-64-v2), so a machine without AVX2 can install too."""
+    version = mr.lifted_version()
     rt = out / 'runtime'
-    shutil.copy2(build / 'libtotkrt.a', rt / 'libtotkrt.a')
+    for cpu, name in (('v3', 'libtotkrt.a'), ('v2', 'libtotkrt-v2.a')):
+        build = CHECK / f'rtlib-{cpu}'
+        shutil.rmtree(build, ignore_errors=True)
+        run([sys.executable, ROOT / 'tools' / 'build_game.py', '--make-runtime-lib', '--toolchain', llvm,
+             '--sysroot', sysroot, '--cpu', cpu, '--deps', out / 'runtime' / 'deps', '--ninja', out / 'bin' / 'ninja',
+             '--version', version, '--gen', MAIN_ROOT / 'generated' / version, '--out', build])
+        shutil.copy2(build / 'libtotkrt.a', rt / name)
     for p in sorted((ROOT / 'runtime').rglob('*')):
         if p.suffix in mr.RUNTIME_SUFFIXES and p.is_file():
             (rt / p.relative_to(ROOT / 'runtime')).parent.mkdir(parents=True, exist_ok=True)
@@ -228,7 +241,7 @@ def used_sysroot_files(out, llvm, sysroot, rtlib_build):
     shutil.rmtree(probe, ignore_errors=True)
     probe.mkdir(parents=True)
     cc = [llvm / 'bin' / 'clang', '--target=x86_64-linux-gnu', f'--sysroot={sysroot}', '-I', out / 'runtime',
-          '-I', out / 'runtime' / 'deps' / 'include', '-I', rtlib_build]
+          '-I', out / 'runtime' / 'deps' / 'include', '-I', CHECK / 'rtlib']
     for i, src in enumerate([*(out / 'runtime' / n for n in sorted(build_game.INSTALL_SIDE)),
                              ROOT / 'installer' / 'hostcheck.c']):
         # romfs.c needs the per-install romfs_config.h: whatever it reads up to there still lands in the .d file
@@ -237,10 +250,10 @@ def used_sysroot_files(out, llvm, sysroot, rtlib_build):
         if (probe / f'{i}.d').is_file():
             used.update(re.findall(r'\S+', (probe / f'{i}.d').read_text().replace('\\\n', ' ')))
     trace = subprocess.run([str(c) for c in [
-        llvm / 'bin' / 'clang', '--target=x86_64-linux-gnu', f'--sysroot={sysroot}', '-fuse-ld=lld',
+        llvm / 'bin' / 'clang', '--target=x86_64-linux-gnu', f'--sysroot={sysroot}', *build_game.LINK_FLAGS[:3],
         '-Wl,--trace', '-Wl,--unresolved-symbols=ignore-all', '-Wl,--whole-archive', out / 'runtime' / 'libtotkrt.a',
         '-Wl,--no-whole-archive', '-L', out / 'runtime' / 'deps' / 'lib',
-        *build_game.LINUX_DEPS_LINK_LIBS, '-o', probe / 'trace.out']],
+        *RELEASE_LIBS, '-o', probe / 'trace.out']],
         capture_output=True, text=True)
     if trace.returncode:
         sys.exit(f'sysroot trace link failed:\n{trace.stderr[-3000:]}')
@@ -308,7 +321,50 @@ def build_sysroot(out, sysroot, files):
 
 # ---- python/ ---------------------------------------------------------------------------------------------------------
 
-def build_python(out):
+def build_tk_xft(out, llvm, sysroot):
+    """Replace standalone Python's no-Xft Tcl/Tk with the same version using system TrueType fonts (#227)."""
+    prefix = WORK / 'tcltk-xft'
+    env = dict(os.environ, CC=sysroot_cc(llvm, sysroot),
+               PKG_CONFIG_SYSROOT_DIR=str(sysroot),
+               PKG_CONFIG_LIBDIR=os.pathsep.join(str(sysroot / p) for p in
+                   ('usr/lib/x86_64-linux-gnu/pkgconfig', 'usr/share/pkgconfig')),
+               PKG_CONFIG_PATH='')
+    sources = {}
+    for name in ('tcl', 'tk'):
+        src = mr.unpack(f'{name}-linux-src') / f'{name}-core-9-0-4'
+        sources[name] = src
+        build = src / 'unix'
+        options = [f'--prefix={prefix}', '--enable-shared', '--disable-zipfs', '--disable-rpath']
+        if name == 'tk':
+            options += [f'--with-tcl={prefix / "lib"}', '--enable-xft', '--disable-libcups', '--disable-xss']
+        run([build / 'configure', *options], cwd=build, env=env)
+        run(['make', f'-j{os.cpu_count() or 4}'], cwd=build, env=env)
+        run(['make', 'install'], cwd=build, env=env)
+    lib = prefix / 'lib'
+    # A successful GUI selftest alone did not catch missing glyphs. Reject a no-Xft build before packaging it.
+    symbols = subprocess.run(['nm', '-D', str(lib / 'libtcl9tk9.0.so')],
+                             capture_output=True, text=True, check=True).stdout
+    if not re.search(r'\bU Xft', symbols):
+        sys.exit('Tcl/Tk build has no Xft font rendering')
+    dst = out / 'python' / 'lib'
+    for name in ('libtcl9.0.so', 'libtcl9tk9.0.so'):
+        shutil.copy2(lib / name, dst / name)
+    # libXft is not on every desktop (the old Tk did not need it) and without it _tkinter fails to import, so the
+    # window would not open at all. python's RPATH ($ORIGIN/../lib) finds these beside the Tk library.
+    sys_lib = sysroot / 'usr' / 'lib' / 'x86_64-linux-gnu'
+    for pattern in ('libXft.so.2*', 'libXrender.so.1*'):
+        for f in sys_lib.glob(pattern):
+            shutil.copy2(f, dst / f.name, follow_symlinks=False)
+    for name in ('tcl9.0', 'tk9.0'):
+        shutil.rmtree(dst / name)
+        shutil.copytree(lib / name, dst / name, symlinks=True)
+    licenses = out / 'licenses'
+    licenses.mkdir(exist_ok=True)
+    for name, src in sources.items():
+        shutil.copy2(src / 'license.terms', licenses / f'{name}-license.terms')
+
+
+def build_python(out, llvm, sysroot):
     src = mr.unpack('python-linux') / 'python'
     py = out / 'python'
     shutil.copytree(src, py, symlinks=True,
@@ -318,14 +374,15 @@ def build_python(out):
     run([exe, '-m', 'pip', 'install', '--no-compile', '--only-binary', ':all:', '-r',
          ROOT / 'tools' / 'requirements-installer.txt'], env=env, stdout=subprocess.DEVNULL)
     run([exe, '-m', 'pip', 'uninstall', '-y', 'pip'], stdout=subprocess.DEVNULL)   # the setup installs nothing
+    build_tk_xft(out, llvm, sysroot)
     strip(py, out / 'llvm' / 'bin' / 'llvm-strip')
     site = next(py.glob('lib/python3.*/site-packages'))
     # The release folder, tools/ and recomp/ on sys.path, as the Windows python's ._pth does: `python -m installer` and
     # the tools importing their siblings work from any directory
-    (site / 'kingdom-release.pth').write_text('../../../..\n../../../../tools\n../../../../recomp\n', encoding='utf-8')
-    check = subprocess.run([str(exe), '-c', 'import tkinter, numpy, lz4.block, cryptography, cffi, pycparser, '
-                            'compression.zstd; print("python ok: Tcl", tkinter.Tcl().eval("info patchlevel"), '
-                            '"numpy", numpy.__version__)'], cwd='/', capture_output=True, text=True)
+    (site / 'totk-release.pth').write_text('../../../..\n../../../../tools\n../../../../recomp\n', encoding='utf-8')
+    check = subprocess.run([str(exe), '-c', 'import tkinter, numpy, lz4.block, cryptography, cffi, pycparser; '
+                            'print("python ok: Tcl", tkinter.Tcl().eval("info patchlevel"), "numpy", numpy.__version__)'],
+                           cwd='/', capture_output=True, text=True)
     if check.returncode:
         sys.exit('bundled python check failed:\n' + check.stderr)
     print(check.stdout.strip())
@@ -345,10 +402,13 @@ def collect_licenses(out, sysroot):
         (doc / 'libc6' / 'copyright', 'glibc-copyright.txt'),
         (doc / 'gcc-10-base' / 'copyright', 'libstdc++-copyright.txt'),
         (doc / 'libvulkan1' / 'copyright', 'vulkan-loader-copyright.txt'),
-        (WORK / 'vulkan-headers-src' / 'LICENSE.md', 'vulkan-headers-LICENSE.txt'),
-        (WORK / 'zstd-src' / 'LICENSE', 'zstd-LICENSE.txt'),
+        (doc / 'libxft2' / 'copyright', 'libXft-copyright.txt'),
+        (doc / 'libxrender1' / 'copyright', 'libXrender-copyright.txt'),
+        (WORK / 'vulkan-headers' / 'LICENSE.md', 'vulkan-headers-LICENSE.txt'),
+        (WORK / 'zstd' / 'LICENSE', 'zstd-LICENSE.txt'),
         (out / 'python' / 'lib' / f'python{sys_version(out)}' / 'LICENSE.txt', 'python-LICENSE.txt'),
         (ROOT / 'runtime' / 'shaders' / 'ffx' / 'LICENSE.txt', 'FidelityFX-FSR-LICENSE.txt'),
+        (ROOT / 'runtime' / 'third_party' / 'FidelityFX' / 'LICENSE.txt', 'FidelityFX-SDK-LICENSE.txt'),
         (WORK / 'hactool-linux' / 'LICENSE', 'hactool-LICENSE.txt'),
         (MAIN_ROOT / 'refs' / 'MacNativeGames' / 'LICENSE', 'MacNativeGames-LICENSE.txt'),
     ]
@@ -366,56 +426,14 @@ def sys_version(out):
 
 
 APPRUN = '''#!/bin/sh
-# AppImage entry: the setup window, then shader translation on the host GPU (same split as kingdom-setup.sh).
-# The GUI prepare step only writes seed files when KINGDOM_PENDING_SHADERS is set; totk --prepare-shaders runs here.
+# The AppImage entry: the setup window, run by the bundled Python from the read-only mount (no bytecode written there).
 HERE="$(dirname "$(readlink -f "$0")")"
 export PYTHONDONTWRITEBYTECODE=1
-PY="$HERE/python/bin/python3"
-PENDING="${XDG_RUNTIME_DIR:-/tmp}/kingdom-pending-shaders.$$"
-: > "$PENDING"
-export KINGDOM_PENDING_SHADERS="$PENDING"
-# -P: without it `-m` puts the current directory first on sys.path, and started from a repository checkout the window
-# imports that checkout's installer/ (dev layout, host clang without SDL3) instead of this release's.
-"$PY" -P -m installer.gui "$@" || true
-sort -u "$PENDING" | while IFS= read -r dest; do
-    [ -n "$dest" ] && [ -x "$dest/totk" ] && [ -f "$dest/seed-answers.bin" ] || continue
-    missing=$(ldd "$dest/totk" 2>/dev/null | awk '/not found/ {print $1}')
-    if [ -n "$missing" ]; then
-        echo "totk needs libraries the system lacks: $missing" >&2
-        continue
-    fi
-    threads="${TOTK_LIB_PREBUILD_THREADS:-}"
-    if [ -z "$threads" ]; then
-        cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
-        threads=$((cpus / 4))
-        [ "$threads" -lt 1 ] && threads=1
-        [ "$threads" -gt 16 ] && threads=16
-    fi
-    shader_status=0
-    if [ ! -f "$dest/shader-prepared.bin" ]; then
-        echo "Preparing shaders in $dest (uses the GPU; a few minutes)..." >&2
-        (cd "$dest" && TOTK_LIB_PREBUILD_THREADS="$threads" ./totk --prepare-shaders) || shader_status=$?
-    elif [ -s "$dest/shader-prepare-journal.bin" ]; then
-        # The window can be rerun after the driver killed an earlier host-side preparation. shader-prepared.bin names
-        # the translated variants, while this journal means their driver-cache prebuild did not finish.
-        shader_status=1
-    fi
-    retry=0
-    while [ "$shader_status" -ne 0 ] && [ -s "$dest/shader-prepare-journal.bin" ] && [ "$retry" -lt 3 ]; do
-        retry=$((retry + 1))
-        echo "The graphics driver crashed; retrying without the variants it was building ($retry/3)..." >&2
-        shader_status=0
-        (cd "$dest" && TOTK_LIB_PREBUILD_THREADS="$threads" ./totk --warm-shaders) || shader_status=$?
-    done
-    if [ "$shader_status" -ne 0 ]; then
-        echo "Shader preparation failed; the game still runs, with stutter at first." >&2
-    fi
-    if [ -d "$dest/shader-cache" ]; then
-        "$PY" "$HERE/tools/pack_shader_cache.py" "$dest/shader-cache" ||
-            echo "Shader cache packing failed; the game still runs." >&2
-    fi
-done
-rm -f "$PENDING"
+# Ignore ~/.local/lib/pythonX.Y/site-packages: a user-installed package such as PyPI's `installer` would shadow ours
+export PYTHONNOUSERSITE=1
+export TCL_LIBRARY="$HERE/python/lib/tcl9.0"
+export TK_LIBRARY="$HERE/python/lib/tk9.0"
+exec "$HERE/python/bin/python3" -m installer.webview_app "$@"
 '''
 
 DESKTOP = '''[Desktop Entry]
@@ -423,18 +441,18 @@ Type=Application
 Name=Kingdom Recomp Setup
 Comment=Builds Tears of the Kingdom for this PC from your own game files
 Exec=AppRun
-Icon=kingdom-setup
+Icon=totk-setup
 Categories=Game;
-Terminal=true
+Terminal=false
 '''
 
 
 def build_entry(out):
     (out / 'AppRun').write_text(APPRUN, encoding='utf-8')
     (out / 'AppRun').chmod(0o755)
-    (out / 'kingdom-setup.desktop').write_text(DESKTOP, encoding='utf-8')
-    shutil.copy2(out / 'runtime' / 'totk.png', out / 'kingdom-setup.png')
-    (out / '.DirIcon').symlink_to('kingdom-setup.png')
+    (out / 'totk-setup.desktop').write_text(DESKTOP, encoding='utf-8')
+    shutil.copy2(out / 'runtime' / 'totk.png', out / 'totk-setup.png')
+    (out / '.DirIcon').symlink_to('totk-setup.png')
 
 
 def write_appimage(out, path):
@@ -489,7 +507,8 @@ def check_bundle(out, no_gpu=False):
     if no_gpu:
         env['KINGDOM_HOST_CHECKED'] = '1'
     r = subprocess.run([str(py), '-m', 'installer', '--lang', 'en-US', '--dest', str(chk / 'install'), '--temp',
-                        str(chk / 'temp')], cwd=out, env=env, capture_output=True, text=True, timeout=600)
+                        str(chk / 'temp'), '--root', str(out)], cwd='/', env=env, capture_output=True, text=True,
+                       timeout=600)
     events = [json.loads(line) for line in r.stdout.splitlines() if line.startswith('{')]
     errors = [e['id'] for e in events if e['type'] == 'error']
     started = any(e['type'] == 'start' and e.get('release') == (out / 'VERSION').read_text().strip() for e in events)
@@ -499,35 +518,44 @@ def check_bundle(out, no_gpu=False):
                  f'{r.stderr[-2000:]}')
     print(f'bundle check: the installer ran the host check from the folder and stopped at the game files '
           f'(exit {r.returncode})')
-    r = subprocess.run([str(py), '-m', 'installer.gui', '--selftest'], cwd=out, env=env,
+    run([py, '-c', 'import tkinter as tk; from tkinter import font; '
+         'root = tk.Tk(); root.withdraw(); '
+         'fonts = [font.nametofont("TkDefaultFont"), font.Font(family="DejaVu Sans"), '
+         'font.Font(family="DejaVu Sans Mono")]; '
+         'missing = [(f.actual("family"), c) for f in fonts for c in "УстановкаЁёЙй" if f.measure(c) <= 0]; '
+         'root.destroy(); assert not missing, f"Cyrillic glyphs missing: {missing}"'], cwd='/', env=env)
+    r = subprocess.run([str(py), '-m', 'installer.gui', '--selftest', '--root', str(out)], cwd='/', env=env,
                        capture_output=True, text=True, timeout=300)
     if r.returncode:
         sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
-    print('bundle check: the window built every screen in both languages and closed')
+    print('bundle check: the window built every screen in every language and closed')
 
 
-def prove(out):
+def prove(out, cpu='v3'):
     """Compile the generated C and link totk with the folder's tools only, then run the probes beside it."""
     out = out.resolve()
-    gen = mr.runtime_gen()
-    if not (gen / 'layout.json').is_file():
-        sys.exit('prove: no lifted game version (generated/v121 or generated/v143)')
-    version = gen.name
+    version = mr.lifted_version()
+    gen = MAIN_ROOT / 'generated' / version
     ext = MAIN_ROOT / 'build' / 'extracted' / version
     chk = CHECK / 'game'
     env = dict(os.environ, PATH=os.pathsep.join([str(out / 'llvm' / 'bin'), str(out / 'bin'), '/usr/bin', '/bin']))
     t0 = time.time()
-    run([out / 'python' / 'bin' / 'python3', out / 'tools' / 'build_game.py', '--toolchain', out / 'llvm',
+    run([out / 'python' / 'bin' / 'python3', out / 'tools' / 'build_game.py', '--toolchain', out / 'llvm', '--cpu', cpu,
          '--sysroot', out / 'llvm' / 'sysroot', '--deps', out / 'runtime' / 'deps', '--runtime', out / 'runtime',
-         '--runtime-lib', out / 'runtime' / 'libtotkrt.a', '--ninja', out / 'bin' / 'ninja', '--version', version,
+         '--runtime-lib', out / 'runtime' / ('libtotkrt-v2.a' if cpu == 'v2' else 'libtotkrt.a'),
+         '--ninja', out / 'bin' / 'ninja', '--version', version,
          '--gen', gen, '--out', chk, '--exefs', ext / 'exefs', '--romfs', ext / 'romfs', '--profile', chk / 'profile'],
         env=env)
     print(f'prove: build {time.time() - t0:.0f} s')
     shutil.copy2(out / 'bin' / 'libSDL3.so.0', chk / 'libSDL3.so.0')
     needed = subprocess.run(['readelf', '-d', str(chk / 'totk')], capture_output=True, text=True).stdout
     print('prove: needs', ', '.join(re.findall(r'\[(lib[^\]]+)\]', needed)))
+    glibc = sorted(set(re.findall(r'GLIBC_(\d+\.\d+)', subprocess.run(['readelf', '-V', str(chk / 'totk')],
+                                                                         capture_output=True, text=True).stdout)),
+                   key=lambda v: tuple(map(int, v.split('.'))))
+    print(f'prove: newest glibc symbol version {glibc[-1] if glibc else "none"}')
     failed = []
-    for probe in mr.PROBES:
+    for probe in ['--selftest', *mr.PROBES]:
         r = subprocess.run([str(chk / 'totk'), probe], cwd=chk, capture_output=True, text=True, timeout=900)
         tail = (r.stdout.strip().splitlines() or [''])[-1]
         print(f'{probe}: exit {r.returncode}: {tail}')
@@ -541,16 +569,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, required=True, help='release folder (replaced)')
     ap.add_argument('--appimage', type=Path, help='also pack the folder as this AppImage')
-    ap.add_argument('--mng', type=Path, default=mr.MNG_REPO,
-                    help='MacNativeGames checkout with history up to make_release.MNG_COMMIT (default refs/MacNativeGames)')
     ap.add_argument('--prove', action='store_true', help='only run the compile-and-probe check on an existing folder')
+    ap.add_argument('--cpu', choices=('v2', 'v3'), default='v3',
+                    help='--prove: build and run the check for this CPU level (default v3)')
     ap.add_argument('--no-gpu', action='store_true', help='the bundle check skips the Vulkan probe (CI runners)')
     args = ap.parse_args()
     out = args.out.resolve()
     if args.prove:
-        prove(out)
+        prove(out, args.cpu)
         return
-    mr.MNG_REPO = args.mng.resolve()
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -560,8 +587,8 @@ def main():
     build_bin(out, llvm, sysroot)
     rtlib = runtime_lib(out, llvm, sysroot)
     build_sysroot(out, sysroot, used_sysroot_files(out, llvm, sysroot, rtlib))
-    build_python(out)
-    mr.build_sources(out)
+    build_python(out, llvm, sysroot)
+    mr.build_sources(out, {})   # no profiles: the Linux setup compiles without one (installer/layout.py, pgo_dir)
     collect_licenses(out, sysroot)
     build_entry(out)
     mr.check_folder(out)
