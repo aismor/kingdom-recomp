@@ -57,6 +57,31 @@ set infbat     TOTK_INF_BATTERY 0
 site infbat main b96074 bd004668 bd004669
 site infbat main b960ec bd004668 bd004669
 
+# More built-ins from MyNXCheats' 1.2.1 file (Arch9SK7/MyNXCheats 6066c82): one word each, the original taken from its
+# restore record. Stealth: the two noise factors read 0.0.
+set stealth    TOTK_STEALTH 0
+site stealth main 695e28 4ea81d00 1e2703e0
+site stealth main 699360 1e200d00 1e2703e0
+# Neutral temperature: no heat or cold state.
+set nothermo   TOTK_NO_TEMPERATURE 0
+site nothermo main b7d13c 1a9f57e0 2a1f03e0
+site nothermo main b7d208 1a9fd7e0 2a1f03e0
+# Gloom does not lower maximum hearts.
+set nogloom    TOTK_NO_GLOOM 0
+site nogloom main 64c7a8 52800088 2a1f03e8
+site nogloom main 64c92c 1a89c108 1a89c128
+# The sages' abilities come back at once (the fcmp keeps writing the flags).
+set companion  TOTK_COMPANION_NO_CD 0
+site companion main baa738 1e212000 1e212020
+site companion main dab18c 1e212000 1e212020
+# Link's damage multiplier 4.0 in place of 1.0.
+set dmg4x      TOTK_DAMAGE_4X 0
+site dmg4x main 9fa138 1e2e1008 1e221008
+site dmg4x main 9fa174 bd400000 1e221000
+# Zonai devices neither blink nor despawn: the elapsed time reads 0.0.
+set zonaitime  TOTK_INF_ZONAI_TIME 0
+site zonaitime main 118e5cc 1e211c41 1e2703e1
+
 # 60 fps: the adaptive present-interval controller (main+0x8f26c8, 1.0.0 0x8f6bec) gets the minimum interval 1.
 site fps60 main 8f273c 6b08015f 7100055f   # clamp: cmp w10, #1 (was cmp w10, w8 = minimum)
 site fps60 main 8f2740 1a89b10a 1a9fa52a   # clamp: csinc w10, w9, wzr, ge (desired = max(desired, 1))

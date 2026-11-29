@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Kingdom Recomp installer for Linux: opens the installer window (installer/gui.py) in a podman container that holds
+# Kingdom Recomp installer for Linux: opens the installer window (installer/webview_app.py) in a podman container that holds
 # the whole toolchain (tools/linux/Containerfile), so the host needs only podman, a Vulkan driver and the libraries
 # totk links (SDL3, libvpx, opus, zstd).
 #
 # The host check (installer/hostcheck.c) and the shader translation (totk --prepare-shaders) need the GPU, which the
 # container does not see: this script runs both on the host, before and after the window.
 #
-# Usage: ./kingdom-setup.sh            (from the repository checkout)
+# Usage: ./kingdom-setup.sh                    (from the repository checkout)
+#        ./kingdom-setup.sh --launch <folder>  (the launch screen of an install: Play, or Update when one is due)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)
@@ -113,17 +114,28 @@ fi
 for var in LANG LC_ALL LC_MESSAGES; do
     if [[ -n "${!var:-}" ]]; then DISPLAY_OPTS+=(-e "$var=${!var}"); fi
 done
+# The cheat search (tools/cheats_fetch.py) takes an optional GitHub token: passed by name, so its value never shows in
+# the podman command line.
+if [[ -n "${GITHUB_TOKEN:-}" ]]; then DISPLAY_OPTS+=(-e GITHUB_TOKEN); fi
+# WebKitGTK inside the container: its bubblewrap sandbox cannot start in a rootless container (the container is the
+# sandbox here) and its GPU compositing has no GPU device, so the page stays blank without these two.
+DISPLAY_OPTS+=(-e WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 -e WEBKIT_DISABLE_COMPOSITING_MODE=1 -e GDK_BACKEND=x11)
+[[ -n "${KINGDOM_NO_UPDATE_CHECK:-}" ]] && DISPLAY_OPTS+=(-e KINGDOM_NO_UPDATE_CHECK)
+[[ -n "${TOTK_INSTALLER_UI:-}" ]] && DISPLAY_OPTS+=(-e TOTK_INSTALLER_UI)
 
 PENDING="$SETUP/pending-shaders"
 : > "$PENDING"
-# "Open folder" in the window: the container has no file manager, so the host opens what the window writes here.
+# "Open folder" and the release page link in the window: the container has no file manager or browser, so the host
+# opens what the window writes here (a folder or an https link, installer/webview_app.py open_path).
 OPEN_FIFO="$SETUP/open-folder"
 rm -f "$OPEN_FIFO" && mkfifo "$OPEN_FIFO"
-( while read -r dir < "$OPEN_FIFO"; do xdg-open "$dir" >/dev/null 2>&1 & done ) &
+( while read -r target < "$OPEN_FIFO"; do
+    if [[ -d "$target" || "$target" == https://* ]]; then xdg-open "$target" >/dev/null 2>&1 & fi
+done ) &
 OPENER=$!
 say "opening the installer window..."
 box "${DISPLAY_OPTS[@]}" -e KINGDOM_HOST_CHECKED=1 -e KINGDOM_PENDING_SHADERS="$PENDING" \
-    -e KINGDOM_OPEN_FIFO="$OPEN_FIFO" -- python -m installer.gui || true
+    -e KINGDOM_OPEN_FIFO="$OPEN_FIFO" -e XDG_CACHE_HOME="$SETUP/cache" -- python -m installer.webview_app "$@" || true
 kill "$OPENER" 2>/dev/null || true
 rm -f "$OPEN_FIFO"
 

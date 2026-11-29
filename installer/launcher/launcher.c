@@ -1,4 +1,5 @@
-/* TotK-Setup.exe: starts python\pythonw.exe -m installer.gui with this exe's folder as the working directory.
+/* TotK-Setup.exe: starts python\pythonw.exe -m installer.webview_app (the web view window, or the Tk one of
+   installer.gui when WebView2 is missing) with this exe's folder as the working directory.
 
    No console window. The two message strings come from the catalog (installer/text/<lang>.json, ids launcher.title and
    launcher.python_missing); tools/make_release.py writes them into launcher_text.h before it compiles this file.
@@ -55,7 +56,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     folder[n > 0 ? n - 1 : 0] = 0;
     if (swprintf(python, PATH_CHARS, L"%ls\\python\\pythonw.exe", folder) < 0 ||
         GetFileAttributesW(python) == INVALID_FILE_ATTRIBUTES) { fail(); return 1; }
-    if (swprintf(command, PATH_CHARS + 64, L"\"%ls\" -m installer.gui", python) < 0) { fail(); return 1; }
+    if (swprintf(command, PATH_CHARS + 64, L"\"%ls\" -m installer.webview_app", python) < 0) { fail(); return 1; }
     if (!CreateProcessW(python, command, NULL, NULL, FALSE, 0, NULL, folder, &si, &pi)) { fail(); return 1; }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);

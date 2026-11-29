@@ -28,6 +28,34 @@ The port reads Atmosphère cheat files, the format Switch homebrew and the emula
 
 The Cheats tab lists the cheats grouped by mod, in the order of the Mods tab. A mod switched off on the Mods tab, or one the port cannot use, contributes no cheats; the change applies at the next start. The Mods tab says how many cheats each mod brought.
 
+## Built-in cheats
+
+The Cheats tab starts with the group "Kingdom Recomp": cheats built into every install as patch sets of
+`recomp/patches-v121.txt` and `recomp/patches-v143.txt`, which need no mod and no rebuild. They are switched like a mod's
+cheats and saved in `cheats\enabled-v<version>.txt` next to `totk.exe`; the list is `k_builtin` in `runtime/cheats.c`,
+and an update whose patch file lacks a set does not show it. Each site is one of the cheat's own instruction writes,
+with the original word taken from the cheat file's restore record and checked against main when the game is lifted.
+
+| Cheat | 1.2.1 | 1.4.3 |
+|---|---|---|
+| Infinite stamina, horse stamina, health, arrows, durability, Zonai devices, food, food buff timer, battery; super jump; free shopping | yes | yes |
+| Stealth, neutral temperature, ignore Gloom, sages without cooldown, damage x4, Zonai devices last forever | yes | yes |
+| Item pickup x8 | yes | no |
+| Items x999, movement speed x2, amiibo without cooldown | no | yes |
+
+## Community cheats from GitHub
+
+The setup window's community cheats card and the group "Community cheats (GitHub)" at the end of the Cheats tab search
+the open cheat collections for files of the installed update: HamletDuFromage/switch-cheats-db and
+ChanseyIsTheBest/NX-60FPS-RES-GFX-Cheats, and with `GITHUB_TOKEN` set in the environment every public repository
+(GitHub's code search needs a token; it is sent only to GitHub and never written to a log). `tools/cheats_fetch.py`
+does both the search and the install; the game starts it through the setup's command in `build-cache\rebuild.txt`
+([installer.md](installer.md), "Rebuilding for the mods"), so the search works in an install made by the setup.
+Choosing a file and confirming it (A twice in the menu) downloads it again and writes it as
+`mods\Community <source>\cheats\<build id>.txt`. Its cheats show at the next start, and its code cheats start the
+rebuild then. The files are third-party cheats that the port does not check: back up your saves first. No collection
+holds a file for 1.4.3 at the time of writing.
+
 ## The file format
 
 Standard Atmosphère: a `[name]` line starts a cheat, `{name}` a master cheat that is always on, and the cheat's opcodes follow as 8-digit hex words. A name with no opcodes is shown as a heading. The file's title line (the one with `TID=`) is not shown.

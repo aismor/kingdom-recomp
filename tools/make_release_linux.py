@@ -433,7 +433,7 @@ export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
 export TCL_LIBRARY="$HERE/python/lib/tcl9.0"
 export TK_LIBRARY="$HERE/python/lib/tk9.0"
-exec "$HERE/python/bin/python3" -m installer.gui "$@"
+exec "$HERE/python/bin/python3" -m installer.webview_app "$@"
 '''
 
 DESKTOP = '''[Desktop Entry]

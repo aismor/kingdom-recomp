@@ -33,6 +33,29 @@ typedef struct {
 
 #define CHEATS_BUILTIN_GROUP "Kingdom Recomp"
 
+// The Cheats tab's search of GitHub's cheat collections for this game version (tools/cheats_fetch.py, started through
+// build-cache/rebuild.txt). Menu thread only. A search lists files; an install writes one into mods/, which the next
+// start reads.
+typedef struct {
+    int busy, install;          // a search or an install runs; install: the last one started was an install
+    int failed, rate_limited;   // the last one failed (error: why); rate_limited: GitHub's hourly limit
+    int searched_all;           // the search covered every public repository (GITHUB_TOKEN set)
+    int found;                  // files the last search listed (cheats_find_result)
+    char error[160];
+    char installed_mod[96];     // the last install's mod folder ("" none) and its cheats
+    int installed_count;
+} CheatsFind;
+typedef struct {
+    char source[400];           // "<owner>/<repo>/<path>"
+    int count;
+    char names[400];            // "; "-separated
+} CheatsFound;
+int cheats_find_available(void);   // build-cache/rebuild.txt names the setup's command
+int cheats_find_search(void);      // 0 when it could not start or one runs
+int cheats_find_install(int index);
+const CheatsFind *cheats_find_poll(void);   // every frame the tab shows: reads the tool's answer once it is there
+const CheatsFound *cheats_find_result(int i);
+
 void cheats_init(void);                    // after rt_patches_init: reads the mods' files and their build status
 int cheats_count(void);
 // 1 when a cheat of an enabled mod waits for a rebuild (CHEAT_REBUILD) and the setup left its rebuild command.

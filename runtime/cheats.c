@@ -537,6 +537,14 @@ static const struct {
     {"Recomp-Items-999", "items999", UI_MENU_BUILTIN_ITEMS, UI_MENU_BUILTIN_ITEMS_DESC},
     {"Recomp-Infinite-Food-Buff", "infoodbuff", UI_MENU_BUILTIN_FOOD_BUFF, UI_MENU_BUILTIN_FOOD_BUFF_DESC},
     {"Recomp-Infinite-Battery", "infbat", UI_MENU_BUILTIN_BATTERY, UI_MENU_BUILTIN_BATTERY_DESC},
+    {"Recomp-Stealth", "stealth", UI_MENU_BUILTIN_STEALTH, UI_MENU_BUILTIN_STEALTH_DESC},
+    {"Recomp-Neutral-Temperature", "nothermo", UI_MENU_BUILTIN_TEMPERATURE, UI_MENU_BUILTIN_TEMPERATURE_DESC},
+    {"Recomp-Ignore-Gloom", "nogloom", UI_MENU_BUILTIN_GLOOM, UI_MENU_BUILTIN_GLOOM_DESC},
+    {"Recomp-Sages-No-Cooldown", "companion", UI_MENU_BUILTIN_COMPANION, UI_MENU_BUILTIN_COMPANION_DESC},
+    {"Recomp-Damage-4x", "dmg4x", UI_MENU_BUILTIN_DAMAGE, UI_MENU_BUILTIN_DAMAGE_DESC},
+    {"Recomp-Zonai-Devices-Last", "zonaitime", UI_MENU_BUILTIN_ZONAI_TIME, UI_MENU_BUILTIN_ZONAI_TIME_DESC},
+    {"Recomp-Speed-2x", "speed2x", UI_MENU_BUILTIN_SPEED, UI_MENU_BUILTIN_SPEED_DESC},
+    {"Recomp-Amiibo-No-Cooldown", "amiibo", UI_MENU_BUILTIN_AMIIBO, UI_MENU_BUILTIN_AMIIBO_DESC},
 };
 
 // cheats/enabled-v<version>.txt in the folder of the executable (dir, with its trailing separator).
@@ -613,6 +621,25 @@ static void builtin_save(void) {
 }
 
 // ---- rebuild: code cheats and ExeFS patches the build lacks
+// Splits the text of rebuild.txt (cmd, cut in place) into argv: at most cap - 1 arguments and a NULL.
+// A relative program is taken from dir, written into program.
+static int command_argv(char *cmd, const char *dir, const char **argv, int cap, char *program, size_t pcap) {
+    int argc = 0;
+    for (char *line = cmd; line && *line && argc < cap - 1;) {
+        char *end = strchr(line, '\n'), *next = end ? end + 1 : NULL;
+        if (end) *end = 0;
+        size_t n = strlen(line);
+        if (n && line[n - 1] == '\r') line[n - 1] = 0;
+        if (*line) argv[argc++] = line;
+        line = next;
+    }
+    argv[argc] = NULL;
+    // CreateProcess resolves a relative program against this process's working folder, which a shortcut may set
+    if (argc && !plat_path_absolute(argv[0]) && snprintf(program, pcap, "%s%s", dir, argv[0]) < (int)pcap)
+        argv[0] = program;
+    return argc;
+}
+
 // The setup writes build-cache\rebuild.txt (installer/steps.py write_rebuild_command), the command that starts its
 // window in rebuild mode on this install folder, one argument per line. The build kit's command (installer/layout.py)
 // is relative to the install folder: its program is taken from this exe's folder, and the command runs with that
@@ -657,20 +684,7 @@ static void rebuild_if_needed(const char *dir) {
     }
     const char *argv[32];
     char program[PLAT_PATH_MAX + 64];
-    int argc = 0;
-    for (char *line = cmd; line && *line && argc < 31;) {
-        char *end = strchr(line, '\n'), *next = end ? end + 1 : NULL;
-        if (end) *end = 0;
-        size_t n = strlen(line);
-        if (n && line[n - 1] == '\r') line[n - 1] = 0;
-        if (*line) argv[argc++] = line;
-        line = next;
-    }
-    argv[argc] = NULL;
-    // CreateProcess resolves a relative program against this process's working folder, which a shortcut may set
-    if (argc && !plat_path_absolute(argv[0]) &&
-        snprintf(program, sizeof program, "%s%s", dir, argv[0]) < (int)sizeof program)
-        argv[0] = program;
+    int argc = command_argv(cmd, dir, argv, 32, program, sizeof program);
     if (argc < 2 || !plat_file_write(skip_path, want, strlen(want))) {
         rt_log("cheats: %d code cheats and %d ExeFS patch files or plugins differ from the build; cannot start the "
                "rebuild (%s)", need, patches, cmd_path);
@@ -795,6 +809,140 @@ void cheats_rebuild_allow(void) {
     snprintf(path, sizeof path, "%sbuild-cache" SEP "rebuild.skip", g_dir);
     plat_fs_unlink(path);
 }
+
+// ---- the Cheats tab's search of GitHub (tools/cheats_fetch.py)
+// The search and the install run the setup's tools/cheats_fetch.py through rebuild.txt's command with its
+// "--rebuild DEST" swapped for "--cheats <cheats_fetch arguments>" (installer/webview_app.py run_cheats_tool), so they
+// run wherever the rebuild does. The tool writes build-cache/cheats-find.tsv (its --tsv format) when it ends; the menu
+// polls for that file. Menu thread only.
+enum { FIND_MAX = 64, FIND_TIMEOUT_MS = 120000, FIND_POLL_MS = 200 };
+static CheatsFind g_find;
+static CheatsFound g_found[FIND_MAX];
+static uint64_t g_find_started, g_find_polled;
+
+static void find_path(char *out, size_t n, const char *suffix) {
+    snprintf(out, n, "%sbuild-cache" SEP "cheats-find.tsv%s", g_dir, suffix);
+}
+
+int cheats_find_available(void) {
+    char path[PLAT_PATH_MAX + 64];
+    snprintf(path, sizeof path, "%sbuild-cache" SEP "rebuild.txt", g_dir);
+    return g_dir[0] && plat_file_exists(path);
+}
+
+static int find_spawn(const char *const *tail, int install) {
+    char path[PLAT_PATH_MAX + 64], tsv[PLAT_PATH_MAX + 64], dest[PLAT_PATH_MAX], program[PLAT_PATH_MAX + 64];
+    if (g_find.busy || !g_dir[0]) return 0;
+    snprintf(path, sizeof path, "%sbuild-cache" SEP "rebuild.txt", g_dir);
+    char *cmd = read_text(path);
+    if (!cmd) return 0;
+    const char *argv[48];
+    int argc = command_argv(cmd, g_dir, argv, 32, program, sizeof program), at = -1;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--rebuild")) at = i;
+    find_path(tsv, sizeof tsv, "");
+    snprintf(dest, sizeof dest, "%s", g_dir);
+    size_t dn = strlen(dest);
+    if (dn > 1) dest[dn - 1] = 0;   // the folder without its trailing separator
+    int ok = at > 0;
+    if (ok) {
+        argc = at;
+        argv[argc++] = "--cheats";
+        for (int i = 0; tail[i] && argc < 40; i++) argv[argc++] = tail[i];
+        const char *more[] = {"--dest", dest, "--tsv", tsv};
+        for (int i = 0; i < 4; i++) argv[argc++] = more[i];
+        argv[argc] = NULL;
+        plat_fs_unlink(tsv);
+        ok = plat_spawn(argv, g_dir);
+    }
+    free(cmd);
+    rt_log("cheats: %s %s", install ? "installing a community cheat file" : "searching GitHub for cheat files",
+           ok ? "started" : "could not start (build-cache/rebuild.txt)");
+    if (!ok) return 0;
+    memset(&g_find, 0, sizeof g_find);
+    g_find.busy = 1;
+    g_find.install = install;
+    g_find_started = g_find_polled = plat_now_ms();
+    return 1;
+}
+
+int cheats_find_search(void) {
+    const char *tail[] = {"search", NULL};
+    return find_spawn(tail, 0);
+}
+
+int cheats_find_install(int index) {
+    char from[PLAT_PATH_MAX + 64], pick[16];
+    if (index < 0 || index >= g_find.found) return 0;
+    find_path(from, sizeof from, ".json");
+    snprintf(pick, sizeof pick, "%d", index);
+    int found = g_find.found;
+    const char *tail[] = {"install", "--from", from, "--pick", pick, NULL};
+    int ok = find_spawn(tail, 1);
+    g_find.found = found;   // the list stays shown while the file installs
+    return ok;
+}
+
+// Reads one tab-separated line into at most n fields (cut in place); returns the count.
+static int tsv_fields(char *line, char **f, int n) {
+    int k = 0;
+    while (k < n) {
+        f[k++] = line;
+        char *tab = strchr(line, '\t');
+        if (!tab) break;
+        *tab = 0;
+        line = tab + 1;
+    }
+    return k;
+}
+
+const CheatsFind *cheats_find_poll(void) {
+    uint64_t now = plat_now_ms();
+    if (!g_find.busy || now - g_find_polled < FIND_POLL_MS) return &g_find;
+    g_find_polled = now;
+    char path[PLAT_PATH_MAX + 64];
+    find_path(path, sizeof path, "");
+    char *text = plat_file_exists(path) ? read_text(path) : NULL;
+    if (!text) {
+        if (now - g_find_started > FIND_TIMEOUT_MS) {
+            g_find.busy = 0, g_find.failed = 1;
+            snprintf(g_find.error, sizeof g_find.error, "no answer after %d s", FIND_TIMEOUT_MS / 1000);
+            rt_log("cheats: the GitHub search gave no answer");
+        }
+        return &g_find;
+    }
+    g_find.busy = 0;
+    char *line = text, *f[5];
+    for (int row = 0; line && *line; row++) {
+        char *end = strchr(line, '\n'), *next = end ? end + 1 : NULL;
+        if (end) *end = 0;
+        int k = tsv_fields(line, f, 5);
+        if (!row) {
+            g_find.failed = k < 2 || strcmp(f[1], "ok") != 0;
+            if (k > 2) snprintf(g_find.error, sizeof g_find.error, "%s", f[2]);
+            g_find.rate_limited = !strcmp(g_find.error, "rate_limited");
+            if (!g_find.install && k > 3) g_find.searched_all = f[3][0] == '1';
+            if (g_find.install && !g_find.failed && k > 4) {
+                snprintf(g_find.installed_mod, sizeof g_find.installed_mod, "%s", f[3]);
+                g_find.installed_count = atoi(f[4]);
+            }
+        } else if (!g_find.install && k >= 4 && g_find.found < FIND_MAX) {
+            CheatsFound *r = &g_found[g_find.found++];
+            snprintf(r->source, sizeof r->source, "%s", f[1]);
+            r->count = atoi(f[2]);
+            snprintf(r->names, sizeof r->names, "%s", f[3]);
+        }
+        line = next;
+    }
+    free(text);
+    if (g_find.install && !g_find.failed) rt_log("cheats: installed %d community cheats into mods/%s",
+                                                 g_find.installed_count, g_find.installed_mod);
+    else if (!g_find.install) rt_log("cheats: the GitHub search found %d cheat files%s", g_find.found,
+                                     g_find.failed ? " and failed" : "");
+    return &g_find;
+}
+
+const CheatsFound *cheats_find_result(int i) { return i >= 0 && i < g_find.found ? &g_found[i] : NULL; }
 
 int cheats_count(void) { return g_n; }
 

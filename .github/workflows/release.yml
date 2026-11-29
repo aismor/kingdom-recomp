@@ -96,6 +96,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # the update lists the setup reads (installer/kingdom_update.py)
+      - run: python3 tools/release_parts.py --tag "v${{ needs.version.outputs.version }}" dist
       - uses: softprops/action-gh-release@v2
         with:
           name: Kingdom Recomp ${{ needs.version.outputs.version }}

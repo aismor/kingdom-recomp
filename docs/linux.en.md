@@ -39,6 +39,8 @@ chmod +x Kingdom-Setup-*-x86_64.AppImage
 ./Kingdom-Setup-*-x86_64.AppImage
 ```
 
+The window is the installer's web page when the AppImage's Python can load the system's WebKitGTK 4.1 and PyGObject; otherwise the Tk window opens, with the same screens (`TOTK_INSTALLER_UI=tk` forces Tk). When it opens it asks for the latest release of `aismor/kingdom-recomp` and offers **Update**: it downloads the new AppImage, checks its SHA-256 and replaces the current one beside `$APPIMAGE` (`KINGDOM_NO_UPDATE_CHECK=1` turns the check off).
+
 The built game carries `libSDL3.so.0` beside it and links Opus, libvpx and zstd statically: only the Vulkan loader comes from the system. The temp folder is `.setup-temp` inside the install folder; at the end only the install logs remain there. To build the AppImage: `python tools/make_release_linux.py --out build/release/Kingdom-Setup-linux --appimage build/release/Kingdom-Setup-x86_64.AppImage` (the `.github/workflows/release.yml` workflow does it, and the Windows zip, on every `v*` tag).
 
 ## Installer (easy path)
@@ -56,6 +58,8 @@ cd kingdom-recomp
 ```
 
 The first run builds the container image, `hactool`, the shader translator and the shader list (a few minutes, needs internet). The CPU and Vulkan check and the shader translation (`totk --prepare-shaders`) run on the host, outside the container, because they need the GPU: the translation runs after you close the window. The game files and the install folder must be under your home, `/run/media`, `/media` or `/mnt`, the folders the container sees.
+
+The window is drawn by the WebKitGTK 4.1 the container carries. `./kingdom-setup.sh --launch <install folder>` opens straight on that install's play or update screen. With `GITHUB_TOKEN` set in the environment, the script passes it to the container by name only, and the community cheats search covers every public repository ([cheats.md](cheats.md)).
 
 To play: `cd <install folder> && ./totk`. The steps below are the manual path, for development.
 

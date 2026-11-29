@@ -60,6 +60,39 @@ site infoodbuff main 3067f4 bd415e80 bd416280 bd015e80
 set infbat TOTK_INF_BATTERY 0
 site infbat main 78251c bd004668 bd004662
 site infbat main 782568 bd004668 bd004662
+
+# More built-ins from the same MyNXCheats 1.4.3 file: one word each, the original taken from its restore record.
+# Stealth: the two noise factors read 0.0.
+set stealth TOTK_STEALTH 0
+site stealth main 4c4d14 1e204100 1e2703e0
+site stealth main 4cb9bc 1e200c20 1e2703e0
+# Neutral temperature: no fire, heat or cold state.
+set nothermo TOTK_NO_TEMPERATURE 0
+site nothermo main 324c14 b9400008 52800068
+site nothermo main 72ae28 1a9f57e0 2a1f03e0
+site nothermo main 72b124 bd400009 bd400809
+# Gloom does not lower maximum hearts.
+set nogloom TOTK_NO_GLOOM 0
+site nogloom main 4414fc 1a89c115 1a89c135
+site nogloom main 441520 52800095 2a1f03f5
+# The sages' abilities come back at once (each fcmp / fccmp keeps writing the flags).
+set companion TOTK_COMPANION_NO_CD 0
+site companion main 1ae99c 1e212000 1e212020
+site companion main 1b5b2c 1e280400 1e282100
+site companion main 6343d0 1e212000 1e212020
+# Link's damage multiplier 4.0 in place of 1.0.
+set dmg4x TOTK_DAMAGE_4X 0
+site dmg4x main 335c40 1e2e1008 1e221008
+site dmg4x main 335ca0 bd400008 1e221008
+# Zonai devices neither blink nor despawn: the elapsed time reads 0.0.
+set zonaitime TOTK_INF_ZONAI_TIME 0
+site zonaitime main 1ccc718 1e201c42 1e2703e2
+# Movement speed 2.0 (the cheat holds a button for it; here it is a switch).
+set speed2x TOTK_SPEED_2X 0
+site speed2x main 47e09c 52a7f008 52a80008
+# An amiibo can be scanned again at once.
+set amiibo TOTK_AMIIBO_NO_CD 0
+site amiibo main 1f87e08 370001e0 d503201f
 # Load-dependent quality (patches-v121.txt, set steady). The graphics settings setup (main+0x5868c4) inlines the
 # three getters 1.2.1 calls: the value 1.2.1 reads at
 # main+0xc7eb24 is the ldr w10, [x10, #0x38] at main+0x58692c, and the getters' slow paths (main+0x586bc8, 0x586c18,

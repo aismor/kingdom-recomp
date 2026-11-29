@@ -59,6 +59,18 @@ Given an update file other than the recorded one (1.1.0, then 1.2.1, then 1.4.3)
 and keeps `profile/`. Saves carry over both ways between 1.2.1 and 1.4.3: 1.4.3 converts a 1.2.1 save on load, and 1.2.1
 loads the saves 1.4.3 wrote.
 
+### Updating the setup
+
+The window asks GitHub for the latest release of `aismor/kingdom-recomp` when it opens (`installer/kingdom_update.py`;
+`KINGDOM_NO_UPDATE_CHECK=1` skips it). A release carries `kingdom-windows.txt` and `kingdom-linux.txt`
+(`tools/release_parts.py`, run by the release workflow): a `tag` line, then one `part <sha256> <bytes> <name> <url>`
+line per file of that platform's setup. Update downloads the parts over https only (redirects included) into
+`%LOCALAPPDATA%\kingdom-setup\<tag>` (`$XDG_CACHE_HOME/kingdom-setup/<tag>` elsewhere), keeps a part whose SHA-256
+already matches, and checks every part before it uses any. On Linux the new AppImage replaces the running one beside
+`$APPIMAGE`; on Windows the zip is unpacked to `Kingdom-Setup-<version>` next to the current setup folder and its
+`TotK-Setup.exe` starts. A repository checkout only shows the release page. The game is rebuilt by the new setup as in
+"Updating the port".
+
 ## Setup steps
 
 1. **Check** before writing anything: an NSZ or XCZ input is unpacked first (below), the files open with the keys, the update is 1.1.0, 1.2.1 or 1.4.3 (by hash, as
@@ -150,7 +162,7 @@ cheat set added or removed before others in the patch file moves their set indic
 lifted too. A change to `recomp/*.py` lifts everything.
 
 `build-cache/rebuild.txt` holds the command that opens the setup window in its rebuild mode on the install folder
-(`installer/gui.py --rebuild <install folder>`, started through `python -c` so the release folder is on `sys.path`
+(`installer/webview_app.py --rebuild <install folder>`, started through `python -c` so the release folder is on `sys.path`
 whatever the working folder), one argument per line. On Windows it names the build kit relative to the install folder
 (`build-kit\python\pythonw.exe`, `build-kit`, `--rebuild .`): `totk.exe` takes the program from its own folder and
 starts the command there, so no path of the setup or of the install folder is stored. When an enabled mod has code
@@ -166,6 +178,13 @@ and runs the rebuild once. On Linux the command starts the AppImage file itself 
 folder>`), because the AppImage's mounted folder is gone once the setup exits; a moved or deleted AppImage means running
 a setup again. Installs set up by an AppImage before this change hold a command into that mount: running the new setup
 once on the install folder writes the new one.
+
+The Cheats tab's search of GitHub runs the same command with `--rebuild <install folder>` swapped for
+`--cheats <arguments>` (`runtime/cheats.c` `cheats_find_search`): `installer/webview_app.py` then runs
+`tools/cheats_fetch.py` with those arguments and no window, and the game polls the `build-cache/cheats-find.tsv` it
+writes ([cheats.md](cheats.md), "Community cheats from GitHub"). An install whose `rebuild.txt` an older setup wrote
+starts the Tk window's rebuild with that argument, which refuses it: the tab says the search failed until a newer
+setup runs on the folder once.
 
 ## Command line
 
@@ -188,7 +207,15 @@ python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
   resume and update are one rule; output kept from another release is re-hashed first.
 - Peak space on the install disk is about 36 GiB, not 22: the extraction copies both Program NCAs (16.3 GiB) next to
   the merged RomFS (15.9 GiB) before it deletes them. The check computes the exact figure.
-- Window (`python -m installer.gui`, `installer/gui.py` draws, `installer/guilogic.py` decides): form (game files and
+- Window (`python -m installer.webview_app`): the page in `installer/web/` drawn by the system's web engine through
+  pywebview (WebView2 on Windows, WebKitGTK 4.1 on Linux), with the look of [DESIGN.md](../DESIGN.md). It has the same
+  form, run and finish screens as the Tk window below, decided by the same `installer/guilogic.py`, plus a launch
+  screen (`--launch <install folder>`: Play, or Update when a newer setup is out), the update chip in the header and a
+  community cheats card ([cheats.md](cheats.md)). When pywebview or its engine does not load (no WebView2 runtime, an
+  AppImage Python without PyGObject), with `TOTK_INSTALLER_UI=tk`, or with an argument only the Tk window takes
+  (`--selftest`, `--shots`), the Tk window opens with the same `--lang`, `--root` and `--rebuild`. `--debug` opens the
+  web inspector.
+- Tk window (`python -m installer.gui`, `installer/gui.py` draws, `installer/guilogic.py` decides): form (game files and
   install sections, the explanations under More details, the share notice next to Start) in the Sun Valley ttk theme
   (`installer/vendor/sv_ttk/`, the platform theme when it does not load), step list with progress, space line,
   collapsible log, Cancel (Ctrl+Break to the CLI's process group, then it waits for the exit), finish screen with Open
@@ -213,10 +240,12 @@ python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
 The unpacked release; `tools/make_release.py` assembles it and `--zip` packs it:
 
 ```
-TotK-Setup.exe        starts python/pythonw.exe -m installer.gui (installer/launcher/launcher.c, no console); the
-                      rest is what the Kit step copies into the install folder's build-kit/
-installer/            the installer: steps, CLI, window, text catalogs (text/<lang>.json), Sun Valley theme (vendor/)
-python/               Python 3.14.9 embeddable + numpy, lz4, cryptography, cffi, pycparser (+ tkinter for the window)
+TotK-Setup.exe        starts python/pythonw.exe -m installer.webview_app (installer/launcher/launcher.c, no console);
+                      the rest is what the Kit step copies into the install folder's build-kit/
+installer/            the installer: steps, CLI, windows (web/ for the web view, the Tk one), text catalogs
+                      (text/<lang>.json), Sun Valley theme (vendor/)
+python/               Python 3.14.9 embeddable + numpy, lz4, cryptography, cffi, pycparser, pywebview and pythonnet
+                      (+ tkinter for the Tk window)
 recomp/, tools/       the lifter and the build, extraction and shader scripts the steps run (copied from the repo)
 llvm/                 llvm-mingw, x86_64-only subset (Apache-2.0 with LLVM exception; mingw-w64 parts permissive)
 runtime/              libtotkrt.a, libtotkrt-v2.a and the headers the generated code and modules.c/romfs.c/patches.c
@@ -255,7 +284,9 @@ Xft against the sniper sysroot so Russian text uses system TrueType fonts. The s
 `libSDL3.so.0` beside it. The folder inside the AppImage:
 
 ```
-AppRun                starts python/bin/python3 -m installer.gui (no bytecode written into the read-only mount)
+AppRun                starts python/bin/python3 -m installer.webview_app (no bytecode written into the read-only
+                      mount); it draws with the host's WebKitGTK when the bundled Python can load the host's PyGObject,
+                      and opens the Tk window otherwise
 totk-setup.desktop, totk-setup.png
 installer/, recomp/, tools/, data/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION   as on Windows
 python/               python-build-standalone 3.14 (with tkinter) + the installer's packages; a .pth puts the folder,

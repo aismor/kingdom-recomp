@@ -2030,11 +2030,12 @@ class Cleanup(Step):
 
 
 # Puts the release folder or the build kit (the argument after -c, made absolute: the kit's is relative to the install
-# folder) on sys.path and runs installer.gui with the rest. `-m installer.gui` finds the package only through the
+# folder) on sys.path and runs installer.webview_app (the Tk window of installer.gui when no web view can draw) with
+# the rest. `-m installer.webview_app` finds the package only through the
 # release Python's ._pth: the Linux release's Python and the dev-mode embeddable one lack that entry, and totk.exe
 # starts the command in the install folder.
 REBUILD_BOOT = ('import os, runpy, sys; sys.path.insert(0, os.path.abspath(sys.argv.pop(1))); '
-                "runpy.run_module('installer.gui', run_name='__main__', alter_sys=True)")
+                "runpy.run_module('installer.webview_app', run_name='__main__', alter_sys=True)")
 
 
 def rebuild_command(ctx):
