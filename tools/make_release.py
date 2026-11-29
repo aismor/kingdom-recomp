@@ -270,7 +270,7 @@ def build_python(out):
     env = dict(os.environ, UV_CACHE_DIR=str(MAIN_ROOT / 'toolchain' / 'uv-cache'))
     run(['uv', 'pip', 'install', '--target', py / 'Lib' / 'site-packages', '--python', sys.executable,
          '--python-platform', 'windows', '--python-version', '3.14', '--only-binary', ':all:',
-         '--no-binary-package', 'proxy-tools', '-r', ROOT / 'tools' / 'requirements-installer.txt'], env=env)
+         '--no-binary', 'proxy-tools', '-r', ROOT / 'tools' / 'requirements-installer.txt'], env=env)
     shutil.rmtree(py / 'Lib' / 'site-packages' / 'bin', ignore_errors=True)   # numpy/cffi console scripts
     tk = tcltk_files()
     for dll in ('_tkinter.pyd', 'tcl90.dll', 'tcl9tk90.dll', 'zlib1.dll'):
