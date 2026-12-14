@@ -11,7 +11,8 @@ setup folder can be deleted after the install and the install folder moved.
    starts `TotK-Setup.exe`.
 2. Picks:
    - the base game (XCI or NSP) and the 1.1.0, 1.2.1 or 1.4.3 update (NSP); an NSZ or XCZ (compressed by the nsz
-     tool) works as it is, the setup unpacks it itself;
+     tool) works as it is, the setup unpacks it itself. A single XCI containing both the base and update needs no
+     separate update file;
    - their `prod.keys`;
    - optionally the firmware folder (`system/Contents/registered` of an unpacked firmware or an emulator's install),
      needed for Chinese, Korean and Traditional Chinese text;
@@ -224,8 +225,9 @@ python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
 The unpacked release; `tools/make_release.py` assembles it and `--zip` packs it:
 
 ```
-TotK-Setup.exe        starts python/pythonw.exe -m installer.gui (installer/launcher/launcher.c, no console); the
-                      rest is what the Kit step copies into the install folder's build-kit/
+TotK-Setup.exe        starts python/pythonw.exe -m installer.webview_app (installer/launcher/launcher.c, no console),
+                      or installer.gui when WebView2 is unavailable; the rest is the build kit (Kit step copies it
+                      into the install folder's build-kit/)
 installer/            the installer: steps, CLI, window, text catalogs (text/<lang>.json), Sun Valley theme (vendor/)
 python/               Python 3.14.9 embeddable + numpy, lz4, cryptography, cffi, pycparser (+ tkinter for the window)
 recomp/, tools/       the lifter and the build, extraction and shader scripts the steps run (copied from the repo)
@@ -266,7 +268,8 @@ Xft against the sniper sysroot so Russian text uses system TrueType fonts. The s
 `libSDL3.so.0` beside it. The folder inside the AppImage:
 
 ```
-AppRun                starts python/bin/python3 -m installer.gui (no bytecode written into the read-only mount)
+AppRun                starts python/bin/python3 -m installer.webview_app (no bytecode written into the read-only mount);
+                      falls back to installer.gui when the web engine is unavailable
 totk-setup.desktop, totk-setup.png
 installer/, recomp/, tools/, data/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION   as on Windows,
                       the execution profiles in data/ included (make_release_linux.py --no-pgo leaves them out)
@@ -289,7 +292,7 @@ bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
   read-only, and a Steam Deck's `/home` is often too full for the generated C while the game goes to the SD card.
 - The game keeps Mesa's shader cache in `mesa-cache` beside `totk` unless `MESA_SHADER_CACHE_DIR` is set, for the
   same reason: RADV fills its default folder in `~/.cache` up to 1 GB.
-- The window follows `LANG` for English or Russian, cancels through SIGTERM to the CLI's process group (the CLI handles
+- The window follows `LANG` for the supported UI languages, cancels through SIGTERM to the CLI's process group (the CLI handles
   it as Ctrl+Break on Windows) and opens the finished folder with `xdg-open`.
 - After a successful graphical install, the setup writes `totk.desktop` to the user's XDG applications directory
   and, if selected, to the desktop reported by `xdg-user-dir DESKTOP`. Some desktops require the user to allow
@@ -326,6 +329,27 @@ repository's root; the copy in the repository alone does nothing.
   so with `keeps_copy` an update rebuilds from what the setup kept there without asking for the game files again.
 - `tests/recomplauncher_test.py` checks the file against the setup (paths, input ids, arguments, ini keys, languages)
   and the event translation. The launcher's schema is at https://recomplauncher.com/schema/recomplauncher.json.
+
+## Running from a source checkout
+
+`./kingdom-setup.sh` uses Podman to keep Clang, Ninja, Python packages, .NET and development libraries in a Fedora
+build container. The host only needs Podman, Python 3, its Vulkan driver and the runtime libraries the installed game
+loads. CPU and Vulkan checks and shader preparation run on the host, where the GPU is available. Paths under the home
+directory and common removable-media mount points are mounted at the same location in the container. The window is
+`installer/webview_app` (WebKitGTK in the container, or the host when run outside it); without pywebview or WebKit it
+falls back to `installer.gui`.
+
+This container path is for development checkouts. A packaged AppImage remains self-contained and starts directly,
+without Podman.
+
+The source launcher checks CPU, Vulkan and runtime libraries on the host before building. It mounts both the logical
+and canonical home paths (including `/home` and `/var/home` on Fedora Atomic), so the file chooser and the build see
+the same files. GPU shader preparation finishes on the host after the installer window closes; a failed preparation
+returns an error, and running setup again retries it.
+
+Installer regression checks run in `.github/workflows/installer.yml`. `python tests/installer_inputs_test.py` covers
+selected paths reaching the CLI, cancellation, missing inputs, combined-XCI splitting and compressed-file routing.
+On Linux with a display it also opens and closes the real Tk file dialog; `xvfb-run -a` supplies a display in CI.
 
 ## Constraints
 

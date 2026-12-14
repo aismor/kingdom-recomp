@@ -16,6 +16,7 @@ display's DPI (installer/dpi.py): fonts and paddings grow with the scale, so Win
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -150,8 +151,11 @@ class ScrollArea(ttk.Frame):
         self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.window, width=e.width))
         root = self.winfo_toplevel()
         root.bind('<FocusIn>', self.reveal_focus, add='+')
-        for sequence in ('<MouseWheel>',) + (('<Button-4>', '<Button-5>') if sys.platform.startswith('linux') else ()):
-            root.bind(sequence, self.wheel, add='+')
+        root.bind('<MouseWheel>', self.wheel, add='+')
+        if sys.platform.startswith('linux'):
+            for button in (4, 5):
+                # Tk 9 renumbers the event's button field. The binding still names the X11 wheel button.
+                root.bind(f'<Button-{button}>', lambda event, b=button: self.wheel(event, b), add='+')
 
     def contains(self, widget):
         return widget is self.canvas or str(widget).startswith(str(self.content) + '.') or widget is self.content
@@ -189,12 +193,13 @@ class ScrollArea(ttk.Frame):
         elif bottom > visible + height:
             self.canvas.yview_moveto((bottom - height) / max(1, self.content.winfo_height()))
 
-    def wheel(self, event):
+    def wheel(self, event, button=None):
         if not self.contains(event.widget) or event.widget.winfo_class() in ('Text', 'Listbox', 'TCombobox'):
             return
         if self.canvas.yview() == (0.0, 1.0):
             return
-        units = -1 if event.num == 4 else 1 if event.num == 5 else -int(event.delta / 120)
+        button = event.num if button is None else button
+        units = -1 if button == 4 else 1 if button == 5 else -int(event.delta / 120)
         if not units and event.delta:
             units = -1 if event.delta > 0 else 1
         self.canvas.yview_scroll(units, 'units')
@@ -692,20 +697,21 @@ class App:
 
     def pick_file(self, name, pick_id):
         # One filter for every game file: the setup tells an NSZ or XCZ from a plain file by its content (Check.unpack)
-        types = [(self.cat('ui.type_game'), '*.nsp *.xci *.nsz *.xcz'), (self.cat('ui.type_all'), '*.*')]
+        types = [(self.cat('ui.type_game'), ('*.nsp', '*.xci', '*.nsz', '*.xcz', '*.NSP', '*.XCI', '*.NSZ', '*.XCZ')),
+                 (self.cat('ui.type_all'), '*')]
         if name == 'keys':
-            types = [(self.cat('ui.type_keys'), '*.keys'), (self.cat('ui.type_all'), '*.*')]
-        path = filedialog.askopenfilename(title=self.cat(pick_id), filetypes=types)
+            types = [(self.cat('ui.type_keys'), ('*.keys', '*.KEYS')), (self.cat('ui.type_all'), '*')]
+        path = filedialog.askopenfilename(parent=self.root, title=self.cat(pick_id), filetypes=types)
         if path:
             self.vars[name].set(os.path.normpath(path))
 
     def pick_firmware(self):
-        path = filedialog.askdirectory(title=self.cat('ui.pick_firmware'), mustexist=True)
+        path = filedialog.askdirectory(parent=self.root, title=self.cat('ui.pick_firmware'), mustexist=True)
         if path:
             self.vars['firmware'].set(os.path.normpath(path))
 
     def pick_dest(self):
-        path = filedialog.askdirectory(title=self.cat('ui.pick_dest'), mustexist=False)
+        path = filedialog.askdirectory(parent=self.root, title=self.cat('ui.pick_dest'), mustexist=False)
         if path:
             self.vars['dest'].set(os.path.normpath(path))
 
@@ -925,12 +931,24 @@ class App:
 
     def open_folder(self):
         dest = self.model.dest
-        if dest and Path(dest).is_dir():
-            if os.name == 'nt':
-                os.startfile(dest)
-            else:
-                subprocess.Popen(['xdg-open', dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
+        if not dest or not Path(dest).is_dir():
+            return
+        if os.name == 'nt':
+            os.startfile(dest)
+            return
+        fifo = os.environ.get('KINGDOM_OPEN_FIFO')
+        if fifo and Path(fifo).exists():
+            try:
+                # The host launcher may have exited. A blocking FIFO open would freeze the Tk event loop.
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(f'{dest}\n')
+            except OSError as e:
+                messagebox.showerror(self.cat('ui.title'), self.cat('internal', exception=type(e).__name__,
+                                                                   detail=str(e)), parent=self.root)
+        elif shutil.which('xdg-open'):
+            subprocess.Popen(['xdg-open', dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
 
 
 # ---- self test ---------------------------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-/* TotK-Setup.exe: starts python\pythonw.exe -m installer.gui with this exe's folder as the working directory.
+/* TotK-Setup.exe: starts python\pythonw.exe -m installer.webview_app with this exe's folder as the working directory.
    TotK-Setup.exe --play [args]: starts game\totk.exe, the game the setup built into this folder for RecompLauncher
    (recomplauncher.json "start", docs/installer.md "RecompLauncher"), in its folder with the rest of the command line
    as it came, waits for it and exits with its exit code. The launcher's guide wants the program the release ships to be
@@ -110,7 +110,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         GetFileAttributesW(python) == INVALID_FILE_ATTRIBUTES) { fail(); return 1; }
     size_t size = wcslen(python) + wcslen(args) + 32;
     wchar_t *command = HeapAlloc(GetProcessHeap(), 0, size * sizeof *command);
-    if (!command || swprintf(command, size, L"\"%ls\" -m installer.gui %ls", python, args) < 0) { fail(); return 1; }
+    if (!command || swprintf(command, size, L"\"%ls\" -m installer.webview_app %ls", python, args) < 0) { fail(); return 1; }
     if (!CreateProcessW(python, command, NULL, NULL, FALSE, 0, NULL, folder, &si, &pi)) { fail(); return 1; }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);

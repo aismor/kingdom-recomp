@@ -1,0 +1,194 @@
+<!doctype html>
+<!-- The installer page (installer/webview_app.py serves it; the look and motion rules are in DESIGN.md). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kingdom Recomp</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="backdrop" aria-hidden="true"></div>
+
+<header class="top">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 48 48" aria-hidden="true">
+      <path d="M24 3 43 14v20L24 45 5 34V14Z" fill="none" stroke="currentColor" stroke-width="2"/>
+      <path d="M24 13 34 31H14Z" fill="none" stroke="currentColor" stroke-width="2"/>
+      <circle cx="24" cy="25" r="3" fill="currentColor"/>
+    </svg>
+    <div>
+      <div class="brand-name">Kingdom Recomp</div>
+      <div class="brand-sub" data-t="ui.title"></div>
+    </div>
+  </div>
+  <div class="top-right">
+    <button class="chip chip-update" id="update-chip" hidden></button>
+    <span class="chip" id="version"></span>
+    <label class="select-wrap select-small">
+      <span class="sr" data-t="web.lang_window"></span>
+      <select id="ui-lang"></select>
+    </label>
+  </div>
+</header>
+
+<main>
+  <!-- launch: an install exists; Play, or Update when this setup or a newer one changes it -->
+  <section class="screen" id="screen-launch" hidden>
+    <div class="hero">
+      <p class="eyebrow" data-t="web.launch_eyebrow"></p>
+      <h1 class="display" data-t="web.launch_title"></h1>
+      <p class="lead" id="launch-text"></p>
+    </div>
+    <div class="card launch-card">
+      <div class="launch-status" id="launch-status"></div>
+      <div class="launch-actions">
+        <button class="btn btn-ghost" id="launch-settings" data-t="web.launch_change"></button>
+        <button class="btn btn-secondary" id="launch-update" hidden></button>
+        <button class="btn btn-primary btn-big" id="launch-play" data-t="web.play"></button>
+      </div>
+      <div class="update-progress" id="update-progress" hidden>
+        <div class="bar"><div class="bar-fill" id="update-bar"></div></div>
+        <span id="update-text"></span>
+      </div>
+    </div>
+    <div class="card notes" id="launch-notes" hidden>
+      <div class="card-label" data-t="web.release_notes"></div>
+      <pre id="launch-notes-text"></pre>
+    </div>
+  </section>
+
+  <!-- form: game files, install folder, options -->
+  <section class="screen" id="screen-form" hidden>
+    <div class="hero">
+      <p class="eyebrow" data-t="web.eyebrow"></p>
+      <h1 class="display" data-t="web.tagline"></h1>
+      <p class="lead" data-t="ui.intro"></p>
+    </div>
+
+    <div class="card">
+      <div class="card-label" data-t="ui.section_files"></div>
+      <div class="field" data-field="base">
+        <label data-t="ui.base"></label>
+        <div class="path"><input type="text" spellcheck="false"><button class="btn btn-ghost" data-pick="base" data-t="ui.browse"></button></div>
+      </div>
+      <div class="field" data-field="update">
+        <label data-t="ui.update"></label>
+        <div class="path"><input type="text" spellcheck="false"><button class="btn btn-ghost" data-pick="update" data-t="ui.browse"></button></div>
+      </div>
+      <div class="field" data-field="keys">
+        <label data-t="ui.keys"></label>
+        <div class="path"><input type="text" spellcheck="false"><button class="btn btn-ghost" data-pick="keys" data-t="ui.browse"></button></div>
+      </div>
+      <div class="field" data-field="firmware">
+        <label data-t="ui.firmware"></label>
+        <div class="path"><input type="text" spellcheck="false"><button class="btn btn-ghost" data-pick="firmware" data-t="ui.browse"></button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-label" data-t="ui.section_install"></div>
+      <div class="field" data-field="dest">
+        <label data-t="ui.dest"></label>
+        <div class="path"><input type="text" spellcheck="false"><button class="btn btn-ghost" data-pick="dest" data-t="ui.browse"></button></div>
+      </div>
+      <div class="field">
+        <label data-t="ui.game_language"></label>
+        <label class="select-wrap"><select id="game-lang"></select></label>
+      </div>
+      <p class="hint" id="update-hint"></p>
+    </div>
+
+    <div class="card">
+      <div class="card-label" data-t="web.section_options"></div>
+      <label class="toggle"><input type="checkbox" id="opt-dlss"><span class="track"><span class="knob"></span></span><span data-t="ui.dlss"></span></label>
+      <label class="toggle"><input type="checkbox" id="opt-fsr"><span class="track"><span class="knob"></span></span><span data-t="ui.fsr"></span></label>
+      <button class="link" id="details-toggle" data-t="ui.more_details"></button>
+      <div class="details" id="details" hidden>
+        <p data-t="ui.dlss_help"></p>
+        <p data-t="ui.fsr_help"></p>
+        <p data-t="ui.formats_help"></p>
+        <p data-t="ui.compressed_help"></p>
+        <p data-t="ui.firmware_help"></p>
+        <p data-t="ui.keys_private"></p>
+      </div>
+    </div>
+
+    <div class="card" id="cheats-card">
+      <div class="card-label" data-t="web.section_cheats"></div>
+      <p class="muted" data-t="web.cheats_intro"></p>
+      <div class="search">
+        <input type="search" id="cheats-query" spellcheck="false">
+        <button class="btn btn-secondary" id="cheats-go" data-t="web.cheats_search"></button>
+      </div>
+      <p class="hint" id="cheats-status"></p>
+      <ul class="results" id="cheats-results"></ul>
+    </div>
+  </section>
+
+  <!-- run: the steps of the CLI -->
+  <section class="screen" id="screen-run" hidden>
+    <div class="hero hero-tight">
+      <p class="eyebrow" data-t="web.run_eyebrow"></p>
+      <h1 class="display display-small" id="run-header"></h1>
+    </div>
+    <div class="run-grid">
+      <ol class="card steps" id="run-steps"></ol>
+      <div class="card run-now">
+        <div class="card-label" data-t="web.now"></div>
+        <p class="phase" id="run-phase"></p>
+        <div class="bar" id="run-bar"><div class="bar-fill" id="run-fill"></div></div>
+        <div class="overall"><span data-t="web.overall"></span><span id="run-overall"></span></div>
+        <p class="muted" id="run-space"></p>
+        <p class="warn" id="run-warn"></p>
+      </div>
+    </div>
+    <div class="card log-card" id="log-card" hidden>
+      <pre class="log" id="log"></pre>
+    </div>
+  </section>
+
+  <!-- finish: the result -->
+  <section class="screen" id="screen-finish" hidden>
+    <div class="hero">
+      <p class="eyebrow" id="finish-eyebrow"></p>
+      <h1 class="display" id="finish-title"></h1>
+      <p class="lead pre" id="finish-text"></p>
+    </div>
+    <ol class="card steps steps-compact" id="finish-steps"></ol>
+    <p class="muted notice" data-t="ui.notice"></p>
+  </section>
+</main>
+
+<footer class="bar-bottom">
+  <p class="status" id="status"></p>
+  <div class="actions" id="actions-form" hidden>
+    <span class="muted small" data-t="ui.notice"></span>
+    <button class="btn btn-primary btn-big" id="start" data-t="ui.start"></button>
+  </div>
+  <div class="actions" id="actions-run" hidden>
+    <button class="btn btn-ghost" id="log-toggle" data-t="ui.show_log"></button>
+    <button class="btn btn-secondary" id="cancel" data-t="ui.cancel"></button>
+  </div>
+  <div class="actions" id="actions-finish" hidden>
+    <button class="btn btn-ghost" id="back" data-t="ui.back"></button>
+    <button class="btn btn-secondary" id="open-folder" data-t="ui.open_folder"></button>
+    <button class="btn btn-secondary" id="close" data-t="ui.close"></button>
+    <button class="btn btn-primary" id="finish-play" data-t="web.play" hidden></button>
+  </div>
+</footer>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title"></h2>
+    <p id="modal-text"></p>
+    <div class="actions">
+      <button class="btn btn-ghost" id="modal-no"></button>
+      <button class="btn btn-primary" id="modal-yes"></button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

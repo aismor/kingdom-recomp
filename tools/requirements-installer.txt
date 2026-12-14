@@ -7,3 +7,5 @@ cryptography==50.0.2
 fonttools==4.68.0
 cffi==2.1.1
 pycparser==3.11
+# installer/webview_app.py: the Kingdom setup window on WebView2 (Windows) or WebKitGTK (Linux).
+pywebview==6.2.1

@@ -7,7 +7,7 @@ default build targets x86-64-v3 (AVX2/FMA); a CPU without them builds with `--cp
 afterwards.
 
 Players who only want to play can use the [installer](installer.md) instead: it builds the game on their machine
-without this toolchain.
+without this toolchain. Maintainers publishing a release follow [release.md](release.md).
 
 ## Toolchain
 

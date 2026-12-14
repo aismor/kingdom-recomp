@@ -460,7 +460,7 @@ if [ "$1" = "--play" ]; then
     [ -x "$HERE/game/totk" ] || exit 2
     cd "$HERE/game" && exec ./totk "$@"
 fi
-exec "$HERE/python/bin/python3" -m installer.gui "$@"
+exec "$HERE/python/bin/python3" -m installer.webview_app "$@"
 '''
 
 DESKTOP = '''[Desktop Entry]

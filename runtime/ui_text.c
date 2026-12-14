@@ -678,6 +678,16 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilinear",
     [UI_MENU_OV_SCALE_DOWN] = "bilinear (FSR only enlarges)",
     [UI_MENU_TAB_CHEATS] = "Cheats",
+    [UI_MENU_PAGE_SCREEN] = "Window, resolution, image quality, colour and HDR.",
+    [UI_MENU_PAGE_GAME] = "Frame rate, languages, play time and updates.",
+    [UI_MENU_PAGE_SOUND] = "Volume, speaker layout and output device.",
+    [UI_MENU_PAGE_CONTROLS] = "Controller layout, button prompts, motion and key bindings.",
+    [UI_MENU_PAGE_AMIIBO] = "Scan amiibo from your dump folder.",
+    [UI_MENU_PAGE_ADVANCED] = "Scheduling, caches, workarounds and diagnostics.",
+    [UI_MENU_PAGE_MODS] = "Installed mods, their load order and the port's own fixes.",
+    [UI_MENU_PAGE_CHEATS] = "The cheat files of your mods.",
+    [UI_MENU_HINT_MOVE] = "Move", [UI_MENU_HINT_CHANGE] = "Change", [UI_MENU_HINT_CLOSE] = "Close",
+    [UI_MENU_HINT_PAGES] = "Pages",
     [UI_MENU_CHEATS_NONE] = "No cheats for this game version. A mod's cheats are an Atmosphere cheat file in its "
                             "cheats folder, named after the game's build: mods\\<mod>\\cheats\\%s. Restart the game to "
                             "read them. For cheats that change the game's code, the game rebuilds itself at start (a "
@@ -1404,6 +1414,16 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "билинейное",
     [UI_MENU_OV_SCALE_DOWN] = "билинейное (FSR только увеличивает)",
     [UI_MENU_TAB_CHEATS] = "Читы",
+    [UI_MENU_PAGE_SCREEN] = "Окно, разрешение, качество изображения, цвет и HDR.",
+    [UI_MENU_PAGE_GAME] = "Частота кадров, языки, время игры и обновления.",
+    [UI_MENU_PAGE_SOUND] = "Громкость, расположение колонок и устройство вывода.",
+    [UI_MENU_PAGE_CONTROLS] = "Раскладка контроллера, подсказки кнопок, гироскоп и назначение клавиш.",
+    [UI_MENU_PAGE_AMIIBO] = "Сканирование amiibo из папки с дампами.",
+    [UI_MENU_PAGE_ADVANCED] = "Планирование, кэши, обходные решения и диагностика.",
+    [UI_MENU_PAGE_MODS] = "Установленные моды, порядок их загрузки и собственные исправления порта.",
+    [UI_MENU_PAGE_CHEATS] = "Файлы читов ваших модов.",
+    [UI_MENU_HINT_MOVE] = "Перемещение", [UI_MENU_HINT_CHANGE] = "Изменить", [UI_MENU_HINT_CLOSE] = "Закрыть",
+    [UI_MENU_HINT_PAGES] = "Страницы",
     [UI_MENU_CHEATS_NONE] = "Для этой версии игры читов нет. Читы мода — это файл читов Atmosphere в его папке cheats "
                             "с именем по сборке игры: mods\\<мод>\\cheats\\%s. Перезапустите игру, чтобы они "
                             "прочитались. Для читов, меняющих код игры, игра пересоберётся сама при запуске (несколько "
@@ -2161,6 +2181,16 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_FSR_SHARPNESS] = "Nitidez do FSR",
     [UI_MENU_FSR_SHARPNESS_DESC] = "Aumento de nitidez da cena 3D após o AMD FSR 3.1 ou FSR 4; 0 desliga.",
     [UI_MENU_TAB_CHEATS] = "Cheats",
+    [UI_MENU_PAGE_SCREEN] = "Janela, resolução, qualidade de imagem, cor e HDR.",
+    [UI_MENU_PAGE_GAME] = "Taxa de quadros, idiomas, tempo de jogo e atualizações.",
+    [UI_MENU_PAGE_SOUND] = "Volume, disposição dos alto-falantes e dispositivo de saída.",
+    [UI_MENU_PAGE_CONTROLS] = "Layout do controle, ícones dos botões, movimento e atalhos de teclas.",
+    [UI_MENU_PAGE_AMIIBO] = "Escaneie amiibo da sua pasta de dumps.",
+    [UI_MENU_PAGE_ADVANCED] = "Agendamento, caches, contornos e diagnóstico.",
+    [UI_MENU_PAGE_MODS] = "Mods instalados, sua ordem de carregamento e as correções do próprio port.",
+    [UI_MENU_PAGE_CHEATS] = "Os arquivos de cheats dos seus mods.",
+    [UI_MENU_HINT_MOVE] = "Mover", [UI_MENU_HINT_CHANGE] = "Alterar", [UI_MENU_HINT_CLOSE] = "Fechar",
+    [UI_MENU_HINT_PAGES] = "Páginas",
     [UI_MENU_CHEATS_NONE] = "Nenhum cheat para esta versão do jogo. Os cheats de um mod são um arquivo de cheats do "
                             "Atmosphere na pasta cheats dele, com o nome da build do jogo: mods\\<mod>\\cheats\\%s. "
                             "Reinicie o jogo para lê-los. Para cheats que alteram o código do jogo, o jogo se recompila "
@@ -2981,6 +3011,16 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_FSR_SHARPNESS] = "FSR 锐度",
     [UI_MENU_FSR_SHARPNESS_DESC] = "AMD FSR 3.1 或 FSR 4 之后 3D 场景的锐化强度；0 为关闭。",
     [UI_MENU_TAB_CHEATS] = "金手指",
+    [UI_MENU_PAGE_SCREEN] = "窗口、分辨率、画质、色彩与 HDR。",
+    [UI_MENU_PAGE_GAME] = "帧率、语言、游戏时间与更新。",
+    [UI_MENU_PAGE_SOUND] = "音量、声道布局与输出设备。",
+    [UI_MENU_PAGE_CONTROLS] = "手柄布局、按键提示、体感与按键绑定。",
+    [UI_MENU_PAGE_AMIIBO] = "从转储文件夹读取 amiibo。",
+    [UI_MENU_PAGE_ADVANCED] = "调度、缓存、兼容修正与诊断。",
+    [UI_MENU_PAGE_MODS] = "已安装的模组、加载顺序与移植版自带的修正。",
+    [UI_MENU_PAGE_CHEATS] = "你的模组中的金手指文件。",
+    [UI_MENU_HINT_MOVE] = "移动", [UI_MENU_HINT_CHANGE] = "更改", [UI_MENU_HINT_CLOSE] = "关闭",
+    [UI_MENU_HINT_PAGES] = "页面",
     [UI_MENU_CHEATS_NONE] = "此游戏版本没有金手指。模组的金手指是它的 cheats 文件夹中以游戏构建命名的 Atmosphere "
                             "金手指文件：mods\\<模组>\\cheats\\%s。重启游戏后才会读取。对于修改游戏代码的金手指，"
                             "游戏会在启动时自行重新构建（几分钟）。",
@@ -3928,6 +3968,16 @@ static const char *const text_de[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilinear",
     [UI_MENU_OV_SCALE_DOWN] = "bilinear (FSR vergrößert nur)",
     [UI_MENU_TAB_CHEATS] = "Cheats",
+    [UI_MENU_PAGE_SCREEN] = "Fenster, Auflösung, Bildqualität, Farbe und HDR.",
+    [UI_MENU_PAGE_GAME] = "Bildrate, Sprachen, Spielzeit und Updates.",
+    [UI_MENU_PAGE_SOUND] = "Lautstärke, Lautsprecheranordnung und Ausgabegerät.",
+    [UI_MENU_PAGE_CONTROLS] = "Controller-Layout, Tastensymbole, Bewegungssteuerung und Tastenbelegung.",
+    [UI_MENU_PAGE_AMIIBO] = "amiibo aus deinem Dump-Ordner scannen.",
+    [UI_MENU_PAGE_ADVANCED] = "Planung, Caches, Workarounds und Diagnose.",
+    [UI_MENU_PAGE_MODS] = "Installierte Mods, ihre Ladereihenfolge und die eigenen Korrekturen des Ports.",
+    [UI_MENU_PAGE_CHEATS] = "Die Cheat-Dateien deiner Mods.",
+    [UI_MENU_HINT_MOVE] = "Bewegen", [UI_MENU_HINT_CHANGE] = "Ändern", [UI_MENU_HINT_CLOSE] = "Schließen",
+    [UI_MENU_HINT_PAGES] = "Seiten",
     [UI_MENU_CHEATS_NONE] = "Keine Cheats für diese Spielversion. Die Cheats eines Mods sind eine "
                             "Atmosphère-Cheatdatei in seinem cheats-Ordner, benannt nach dem Build des Spiels: "
                             "mods\\<mod>\\cheats\\%s. Starte das Spiel neu, um sie zu lesen. Für Cheats, die den "
@@ -4921,6 +4971,16 @@ static const char *const text_fr[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilinéaire",
     [UI_MENU_OV_SCALE_DOWN] = "bilinéaire (FSR ne fait qu'agrandir)",
     [UI_MENU_TAB_CHEATS] = "Triches",
+    [UI_MENU_PAGE_SCREEN] = "Fenêtre, résolution, qualité d'image, couleur et HDR.",
+    [UI_MENU_PAGE_GAME] = "Fréquence d'images, langues, temps de jeu et mises à jour.",
+    [UI_MENU_PAGE_SOUND] = "Volume, disposition des haut-parleurs et périphérique de sortie.",
+    [UI_MENU_PAGE_CONTROLS] = "Disposition de la manette, icônes des boutons, gyroscope et attribution des touches.",
+    [UI_MENU_PAGE_AMIIBO] = "Scanner des amiibo depuis votre dossier de dumps.",
+    [UI_MENU_PAGE_ADVANCED] = "Planification, caches, contournements et diagnostic.",
+    [UI_MENU_PAGE_MODS] = "Mods installés, leur ordre de chargement et les correctifs propres au portage.",
+    [UI_MENU_PAGE_CHEATS] = "Les fichiers de triche de vos mods.",
+    [UI_MENU_HINT_MOVE] = "Déplacer", [UI_MENU_HINT_CHANGE] = "Modifier", [UI_MENU_HINT_CLOSE] = "Fermer",
+    [UI_MENU_HINT_PAGES] = "Pages",
     [UI_MENU_CHEATS_NONE] = "Aucun code de triche pour cette version du jeu. Les codes d'un mod sont un fichier de "
                             "triche Atmosphère dans son dossier cheats, nommé d'après le build du jeu : "
                             "mods\\<mod>\\cheats\\%s. Redémarrez le jeu pour les lire. Pour les codes qui modifient "
@@ -5900,6 +5960,16 @@ static const char *const text_es[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilineal",
     [UI_MENU_OV_SCALE_DOWN] = "bilineal (FSR solo amplía)",
     [UI_MENU_TAB_CHEATS] = "Trucos",
+    [UI_MENU_PAGE_SCREEN] = "Ventana, resolución, calidad de imagen, color y HDR.",
+    [UI_MENU_PAGE_GAME] = "Velocidad de fotogramas, idiomas, tiempo de juego y actualizaciones.",
+    [UI_MENU_PAGE_SOUND] = "Volumen, disposición de altavoces y dispositivo de salida.",
+    [UI_MENU_PAGE_CONTROLS] = "Distribución del mando, iconos de botones, movimiento y asignación de teclas.",
+    [UI_MENU_PAGE_AMIIBO] = "Escanea amiibo desde tu carpeta de volcados.",
+    [UI_MENU_PAGE_ADVANCED] = "Planificación, cachés, soluciones alternativas y diagnóstico.",
+    [UI_MENU_PAGE_MODS] = "Mods instalados, su orden de carga y las correcciones propias del port.",
+    [UI_MENU_PAGE_CHEATS] = "Los archivos de trucos de tus mods.",
+    [UI_MENU_HINT_MOVE] = "Mover", [UI_MENU_HINT_CHANGE] = "Cambiar", [UI_MENU_HINT_CLOSE] = "Cerrar",
+    [UI_MENU_HINT_PAGES] = "Páginas",
     [UI_MENU_CHEATS_NONE] = "No hay trucos para esta versión del juego. Los trucos de un mod son un archivo de trucos "
                             "de Atmosphère en su carpeta cheats, con el nombre de la build del juego: "
                             "mods\\<mod>\\cheats\\%s. Reinicia el juego para leerlos. Para los trucos que cambian el "
@@ -6880,6 +6950,16 @@ static const char *const text_it[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilineare",
     [UI_MENU_OV_SCALE_DOWN] = "bilineare (FSR solo ingrandisce)",
     [UI_MENU_TAB_CHEATS] = "Trucchi",
+    [UI_MENU_PAGE_SCREEN] = "Finestra, risoluzione, qualità d'immagine, colore e HDR.",
+    [UI_MENU_PAGE_GAME] = "Frequenza dei fotogrammi, lingue, tempo di gioco e aggiornamenti.",
+    [UI_MENU_PAGE_SOUND] = "Volume, disposizione degli altoparlanti e dispositivo di uscita.",
+    [UI_MENU_PAGE_CONTROLS] = "Layout del controller, icone dei pulsanti, movimento e assegnazione dei tasti.",
+    [UI_MENU_PAGE_AMIIBO] = "Scansiona amiibo dalla tua cartella di dump.",
+    [UI_MENU_PAGE_ADVANCED] = "Pianificazione, cache, soluzioni alternative e diagnostica.",
+    [UI_MENU_PAGE_MODS] = "Mod installate, il loro ordine di caricamento e le correzioni proprie del port.",
+    [UI_MENU_PAGE_CHEATS] = "I file dei trucchi delle tue mod.",
+    [UI_MENU_HINT_MOVE] = "Sposta", [UI_MENU_HINT_CHANGE] = "Cambia", [UI_MENU_HINT_CLOSE] = "Chiudi",
+    [UI_MENU_HINT_PAGES] = "Pagine",
     [UI_MENU_CHEATS_NONE] = "Nessun trucco per questa versione del gioco. I trucchi di una mod sono un file di "
                             "trucchi Atmosphère nella sua cartella cheats, con il nome della build del gioco: "
                             "mods\\<mod>\\cheats\\%s. Riavvia il gioco per leggerli. Per i trucchi che cambiano il "
@@ -7841,6 +7921,16 @@ static const char *const text_nl[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilineair",
     [UI_MENU_OV_SCALE_DOWN] = "bilineair (FSR vergroot alleen)",
     [UI_MENU_TAB_CHEATS] = "Cheats",
+    [UI_MENU_PAGE_SCREEN] = "Venster, resolutie, beeldkwaliteit, kleur en HDR.",
+    [UI_MENU_PAGE_GAME] = "Beeldsnelheid, talen, speeltijd en updates.",
+    [UI_MENU_PAGE_SOUND] = "Volume, luidsprekeropstelling en uitvoerapparaat.",
+    [UI_MENU_PAGE_CONTROLS] = "Controllerindeling, knopsymbolen, bewegingsbesturing en toetstoewijzing.",
+    [UI_MENU_PAGE_AMIIBO] = "Scan amiibo uit je dumpmap.",
+    [UI_MENU_PAGE_ADVANCED] = "Planning, caches, workarounds en diagnose.",
+    [UI_MENU_PAGE_MODS] = "Geïnstalleerde mods, hun laadvolgorde en de eigen correcties van de port.",
+    [UI_MENU_PAGE_CHEATS] = "De cheatbestanden van je mods.",
+    [UI_MENU_HINT_MOVE] = "Bewegen", [UI_MENU_HINT_CHANGE] = "Wijzigen", [UI_MENU_HINT_CLOSE] = "Sluiten",
+    [UI_MENU_HINT_PAGES] = "Pagina's",
     [UI_MENU_CHEATS_NONE] = "Geen cheats voor deze spelversie. De cheats van een mod zijn een Atmosphère-cheatbestand "
                             "in zijn cheats-map, genoemd naar de build van het spel: mods\\<mod>\\cheats\\%s. Start "
                             "het spel opnieuw om ze te lezen. Voor cheats die de spelcode wijzigen, bouwt het spel "
@@ -8669,6 +8759,16 @@ static const char *const text_ja[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "バイリニア",
     [UI_MENU_OV_SCALE_DOWN] = "バイリニア (FSR は拡大のみ)",
     [UI_MENU_TAB_CHEATS] = "チート",
+    [UI_MENU_PAGE_SCREEN] = "ウィンドウ、解像度、画質、色、HDR。",
+    [UI_MENU_PAGE_GAME] = "フレームレート、言語、プレイ時間、アップデート。",
+    [UI_MENU_PAGE_SOUND] = "音量、スピーカー構成、出力デバイス。",
+    [UI_MENU_PAGE_CONTROLS] = "コントローラー配置、ボタン表示、モーション、キー割り当て。",
+    [UI_MENU_PAGE_AMIIBO] = "ダンプフォルダーから amiibo を読み込みます。",
+    [UI_MENU_PAGE_ADVANCED] = "スケジューリング、キャッシュ、回避策、診断。",
+    [UI_MENU_PAGE_MODS] = "インストール済みの Mod、読み込み順、移植版独自の修正。",
+    [UI_MENU_PAGE_CHEATS] = "Mod のチートファイル。",
+    [UI_MENU_HINT_MOVE] = "移動", [UI_MENU_HINT_CHANGE] = "変更", [UI_MENU_HINT_CLOSE] = "閉じる",
+    [UI_MENU_HINT_PAGES] = "ページ",
     [UI_MENU_CHEATS_NONE] = "このゲームバージョン用のチートはありません。Mod のチートは、その cheats フォルダーにある、ゲームのビルド名を付けた Atmosphère のチートファイルです: "
                             "mods\\<mod>\\cheats\\%s。読み込むにはゲームを再起動してください。ゲームコードを変えるチートの場合、ゲームは起動時に自分を再ビルドします (数分)。",
     [UI_MENU_CHEATS_MOD] = "%s: チート %d 個",
@@ -9482,6 +9582,16 @@ static const char *const text_ko[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "바이리니어",
     [UI_MENU_OV_SCALE_DOWN] = "바이리니어 (FSR은 확대 전용)",
     [UI_MENU_TAB_CHEATS] = "치트",
+    [UI_MENU_PAGE_SCREEN] = "창, 해상도, 화질, 색상 및 HDR.",
+    [UI_MENU_PAGE_GAME] = "프레임 레이트, 언어, 플레이 시간 및 업데이트.",
+    [UI_MENU_PAGE_SOUND] = "음량, 스피커 구성 및 출력 장치.",
+    [UI_MENU_PAGE_CONTROLS] = "컨트롤러 배치, 버튼 표시, 모션 및 키 할당.",
+    [UI_MENU_PAGE_AMIIBO] = "덤프 폴더에서 amiibo를 읽습니다.",
+    [UI_MENU_PAGE_ADVANCED] = "스케줄링, 캐시, 우회 설정 및 진단.",
+    [UI_MENU_PAGE_MODS] = "설치된 모드, 로드 순서 및 포트 자체 수정.",
+    [UI_MENU_PAGE_CHEATS] = "모드의 치트 파일.",
+    [UI_MENU_HINT_MOVE] = "이동", [UI_MENU_HINT_CHANGE] = "변경", [UI_MENU_HINT_CLOSE] = "닫기",
+    [UI_MENU_HINT_PAGES] = "페이지",
     [UI_MENU_CHEATS_NONE] = "이 게임 버전용 치트가 없습니다. 모드의 치트는 그 cheats 폴더에 있는, 게임 빌드 이름을 붙인 Atmosphère 치트 파일입니다: "
                             "mods\\<mod>\\cheats\\%s. 불러오려면 게임을 재시작하세요. 게임 코드를 바꾸는 치트라면 게임이 시작 시 스스로를 다시 빌드합니다(몇 분).",
     [UI_MENU_CHEATS_MOD] = "%s: 치트 %d개",
@@ -10165,6 +10275,16 @@ static const char *const text_vi[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_BILINEAR] = "bilinear",
     [UI_MENU_OV_SCALE_DOWN] = "bilinear (FSR only enlarges)",
     [UI_MENU_TAB_CHEATS] = "Cheat",
+    [UI_MENU_PAGE_SCREEN] = "Cửa sổ, độ phân giải, chất lượng hình ảnh, màu sắc và HDR.",
+    [UI_MENU_PAGE_GAME] = "Tốc độ khung hình, ngôn ngữ, thời gian chơi và cập nhật.",
+    [UI_MENU_PAGE_SOUND] = "Âm lượng, bố trí loa và thiết bị đầu ra.",
+    [UI_MENU_PAGE_CONTROLS] = "Bố cục tay cầm, biểu tượng nút, cảm biến chuyển động và gán phím.",
+    [UI_MENU_PAGE_AMIIBO] = "Quét amiibo từ thư mục dump của bạn.",
+    [UI_MENU_PAGE_ADVANCED] = "Lập lịch, bộ nhớ đệm, giải pháp tạm thời và chẩn đoán.",
+    [UI_MENU_PAGE_MODS] = "Các mod đã cài, thứ tự tải và các bản sửa riêng của bản port.",
+    [UI_MENU_PAGE_CHEATS] = "Các tệp cheat trong mod của bạn.",
+    [UI_MENU_HINT_MOVE] = "Di chuyển", [UI_MENU_HINT_CHANGE] = "Thay đổi", [UI_MENU_HINT_CLOSE] = "Đóng",
+    [UI_MENU_HINT_PAGES] = "Trang",
     [UI_MENU_CHEATS_NONE] = "Không có cheat cho phiên bản game này. Cheat của mod là tệp cheat Atmosphere trong thư mục "
                             "cheats của nó, đặt theo bản dựng của game: mods\\<mod>\\cheats\\%s. Hãy khởi động lại game để "
                             "đọc chúng. Với cheat thay đổi mã game, game tự dựng lại khi khởi động (vài phút).",
