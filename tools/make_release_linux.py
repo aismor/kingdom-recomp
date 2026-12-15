@@ -434,6 +434,28 @@ export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
 export TCL_LIBRARY="$HERE/python/lib/tcl9.0"
 export TK_LIBRARY="$HERE/python/lib/tk9.0"
+if [ "$1" = "--port-updates" ]; then
+    shift
+    exec "$HERE/python/bin/python3" -I -m installer.updates "$@"
+fi
+# The game makes missing RomFS patch folders and a mod's UI layout copy with the bundled generator: its
+# build-cache/rebuild.txt names this AppImage, so it starts it with --make-romfs-patches first (runtime/romfs.c
+# prepare_tools).
+if [ "$1" = "--make-romfs-patches" ]; then
+    shift
+    exec "$HERE/python/bin/python3" "$HERE/tools/make_romfs_patches.py" "$@"
+fi
+# RecompLauncher's setup step: the setup without its window, on game/ beside AppRun in the folder the launcher unpacked
+# the AppImage to (installer/recomplauncher.py).
+if [ "$1" = "--launcher-prepare" ]; then
+    exec "$HERE/python/bin/python3" -m installer.recomplauncher "$@"
+fi
+# RecompLauncher's start: the game the setup built into game/, in its folder; exit code 2 without one, as TotK-Setup.exe --play (installer/launcher/launcher.c).
+if [ "$1" = "--play" ]; then
+    shift
+    [ -x "$HERE/game/totk" ] || exit 2
+    cd "$HERE/game" && exec ./totk "$@"
+fi
 exec "$HERE/python/bin/python3" -m installer.webview_app "$@"
 '''
 

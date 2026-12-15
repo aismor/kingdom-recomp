@@ -22,12 +22,22 @@ die() { printf '\033[1;31m[kingdom-setup]\033[0m %s\n' "$*" >&2; exit 1; }
 command -v podman >/dev/null || die "podman not found. Fedora: sudo dnf install podman; Ubuntu/Debian: sudo apt install podman"
 mkdir -p "$SETUP"
 
-# ---- container image: rebuilt when its recipe or the installer's Python packages change
+# ---- container image: rebuilt when its recipe or the installer's Python packages change. The image is also saved to
+# build/setup/kingdom-setup.image, so a later run without the image (another podman store, offline) loads it instead.
 TAG=$(cat "$ROOT/tools/linux/Containerfile" "$ROOT/tools/requirements-installer.txt" | sha256sum | cut -c1-12)
 IMAGE="localhost/kingdom-setup:$TAG"
+ARCHIVE="$SETUP/kingdom-setup.image"
+META="$SETUP/.image"
+if ! podman image exists "$IMAGE" && [[ -f "$ARCHIVE" && "$(cat "$META" 2>/dev/null)" == "$IMAGE" ]]; then
+    say "loading the setup container from $ARCHIVE ..."
+    podman load -i "$ARCHIVE"
+fi
 if ! podman image exists "$IMAGE"; then
     say "building the container image (first run only, a few minutes)..."
     podman build -t "$IMAGE" -f "$ROOT/tools/linux/Containerfile" "$ROOT/tools"
+    say "saving $ARCHIVE (reuse with: podman load -i $ARCHIVE)"
+    podman save -o "$ARCHIVE" "$IMAGE"
+    printf '%s\n' "$IMAGE" > "$META"
 fi
 
 # Paths the window may pick (game files, install folder) are mounted at the same place, so the paths totk.exe has
@@ -41,6 +51,10 @@ ALIAS="/home/$(id -un)"
 if [[ "$ALIAS" != "$HOME" && "$(readlink -f "$ALIAS" 2>/dev/null)" == "$(readlink -f "$HOME")" ]]; then
     MOUNTS+=(-v "$HOME:$ALIAS")
 fi
+REAL_HOME=$(readlink -f "$HOME")
+if [[ "$REAL_HOME" != "$HOME" ]]; then
+    MOUNTS+=(-v "$REAL_HOME:$REAL_HOME")
+fi
 
 box() {   # box [podman run options] -- command...
     local opts=()
@@ -50,16 +64,37 @@ box() {   # box [podman run options] -- command...
         "${opts[@]}" "$IMAGE" "$@"
 }
 
-# ---- host check: CPU (x86-64-v3) and a Vulkan 1.3 device, probed on the host
+# The install compiles inside the setup container and links its libvpx. The host may ship a newer libvpx with another
+# soname (Fedora 45: libvpx.so.12 while the container has libvpx.so.9): the container's copy then goes beside totk.
+bundle_container_libs() {
+    local dest="$1" missing
+    [[ -x "$dest/totk" ]] || return 0
+    if ! ldd "$dest/totk" 2>/dev/null | grep -q 'libvpx.so.9 => not found'; then
+        return 0
+    fi
+    say "copying libvpx from the setup container next to totk (host libvpx uses a newer soname)..."
+    box -- bash -euc 'cp -L /usr/lib64/libvpx.so.9* "$1/"' _ "$dest"
+    if command -v patchelf >/dev/null; then
+        patchelf --set-rpath '$ORIGIN' "$dest/totk" 2>/dev/null || true
+    fi
+    missing=$(ldd "$dest/totk" 2>/dev/null | awk '/not found/ {print $1}')
+    if [[ -n "$missing" ]]; then
+        [[ ":$missing:" != *:libvpx.so.9:* ]] || say "run: LD_LIBRARY_PATH=\"$dest\" $dest/totk"
+        return 1
+    fi
+    return 0
+}
+
+# ---- host check: CPU (x86-64-v2 or v3), a Vulkan 1.3 device and the libraries totk links, probed on the host
 say "checking CPU and Vulkan..."
 box -- clang -O1 installer/hostcheck.c -ldl -o "$SETUP/hostcheck"
 HOST_JSON=$("$SETUP/hostcheck") || die "the host check failed to run"
 python3 - "$HOST_JSON" <<'EOF' || exit 1
-import json, sys
+import ctypes, ctypes.util, json, sys
 h = json.loads(sys.argv[1])
 fail = None
-if not h['x86_64_v3']:
-    fail = 'the CPU lacks AVX2 (x86-64-v3)'
+if not h['x86_64_v2']:
+    fail = 'the CPU lacks x86-64-v2 (SSE4.2)'
 elif not h['loader']:
     fail = 'no Vulkan loader (libvulkan.so.1): install your GPU driver and vulkan-loader'
 elif not h['devices']:
@@ -69,7 +104,17 @@ elif not any(tuple(d['api'][:2]) >= (1, 3) for d in h['devices']):
 if fail:
     sys.exit(f'[kingdom-setup] {fail}')
 print('[kingdom-setup] ' + ', '.join(f"{d['name']} (Vulkan {d['api'][0]}.{d['api'][1]})" for d in h['devices']))
+for library in ('SDL3', 'opus', 'vpx', 'zstd'):
+    path = ctypes.util.find_library(library)
+    try:
+        if not path:
+            raise OSError('library not found')
+        ctypes.CDLL(path)
+    except OSError as e:
+        sys.exit(f'[kingdom-setup] Install the host runtime library {library} before building: {e}')
 EOF
+# v3 is the faster build; v2 runs on CPUs without AVX2/FMA (installer/steps.py Check.check_host reads it)
+HOST_CPU=$(python3 -c 'import json,sys; print("v3" if json.loads(sys.argv[1])["x86_64_v3"] else "v2")' "$HOST_JSON")
 
 # ---- what the installer steps run, built once in the container (installer/layout.py, Linux dev layout)
 if [[ ! -x "$ROOT/toolchain/hactool/hactool" ]]; then
@@ -133,16 +178,19 @@ rm -f "$OPEN_FIFO" && mkfifo "$OPEN_FIFO"
     if [[ -d "$target" || "$target" == https://* ]]; then xdg-open "$target" >/dev/null 2>&1 & fi
 done ) &
 OPENER=$!
+trap 'kill "$OPENER" 2>/dev/null || true; rm -f "$OPEN_FIFO"' EXIT
 say "opening the installer window..."
-box "${DISPLAY_OPTS[@]}" -e KINGDOM_HOST_CHECKED=1 -e KINGDOM_PENDING_SHADERS="$PENDING" \
-    -e KINGDOM_OPEN_FIFO="$OPEN_FIFO" -e XDG_CACHE_HOME="$SETUP/cache" -- python -m installer.webview_app "$@" || true
+box "${DISPLAY_OPTS[@]}" -e KINGDOM_HOST_CHECKED=1 -e KINGDOM_HOST_CPU="$HOST_CPU" \
+    -e KINGDOM_PENDING_SHADERS="$PENDING" -e KINGDOM_OPEN_FIFO="$OPEN_FIFO" -e XDG_CACHE_HOME="$SETUP/cache" \
+    -- python -m installer.webview_app "$@" || true
 kill "$OPENER" 2>/dev/null || true
 rm -f "$OPEN_FIFO"
 
 # ---- after the window: the shader translation of every install the Prepare step seeded, on the host's GPU
 sort -u "$PENDING" | while IFS= read -r dest; do
     [[ -n "$dest" && -x "$dest/totk" && -f "$dest/seed-answers.bin" ]] || continue
-    missing=$(ldd "$dest/totk" | awk '/not found/ {print $1}')
+    bundle_container_libs "$dest" || true
+    missing=$(ldd "$dest/totk" 2>/dev/null | awk '/not found/ {print $1}')
     if [[ -n "$missing" ]]; then
         say "totk needs libraries the system lacks: $(echo $missing)"
         say "Fedora: sudo dnf install SDL3 libvpx opus libzstd   Ubuntu/Debian: sudo apt install libsdl3-0 libvpx9 libopus0 libzstd1"

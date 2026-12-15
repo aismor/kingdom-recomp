@@ -12,7 +12,7 @@ Para a arquitetura do projeto, veja [architecture.md](architecture.md). O fluxo 
 | Item | Detalhe |
 |------|---------|
 | SO | Linux recente (testado em Fedora; outras distros com os pacotes equivalentes) |
-| CPU | x86-64 com **AVX2** |
+| CPU | x86-64-v2 (SSE4.2) ou mais nova; com **AVX2** (x86-64-v3) o jogo é compilado na versão mais rápida |
 | GPU | Vulkan **1.3** e extensão **`VK_EXT_external_memory_host`** |
 | Espaço | Cerca de **60 GB** na pasta de trabalho (`build/`) durante extração e compilação |
 | Ferramentas | **clang**, **lld**, **ninja**, **git**, **pkg-config** |
@@ -26,7 +26,7 @@ Opcional: [uv](https://docs.astral.sh/uv/) para criar os ambientes Python (como 
 
 Desde a release **0.2.3-aismor**, a localização **oficial** pt-BR (interface, diálogos escritos e legendas) foi validada com dados na atualização **1.4.3**. Use base + update **1.4.3** (ou XCI que já inclua essa atualização), não apenas a 1.2.1.
 
-**Instalador e menu do Recomp:** com o sistema em português (ou `LANG=pt_BR.UTF-8`), a janela do instalador abre em português. No menu do jogo (F1), em **Menu → Idioma do menu**, dá para fixar português ou deixar **Automático (do sistema)**.
+**Instalador e menu do Recomp:** com o sistema em português (ou `LANG=pt_BR.UTF-8`), a janela do instalador abre em português. No menu do jogo (F1), em **Jogo → Idioma do menu**, dá para fixar português ou deixar **Automático (do sistema)**.
 
 **Legendas e texto do jogo (localização oficial):** na instalação, escolha **Português (Brasil)** como idioma do jogo. O instalador grava `lang = pt-BR` no `totk.ini` e o jogo lê os arquivos de idioma do RomFS que **vieram da sua extração** (base + atualização). Isso cobre interface, diálogos escritos e legendas em português; a **voz** continua a da localização original da Nintendo (não há dublagem pt-BR oficial completa como nos mods comunitários).
 
@@ -65,7 +65,7 @@ cd kingdom-recomp
 ./kingdom-setup.sh
 ```
 
-Na primeira execução o script monta a imagem do container, o `hactool`, o tradutor de shaders e a lista de shaders (alguns minutos, com internet). A verificação de CPU e Vulkan e a tradução dos shaders (`totk --prepare-shaders`) rodam no sistema, fora do container, porque precisam da GPU: a tradução acontece depois que você fecha a janela. Os arquivos do jogo e a pasta de instalação precisam estar na sua home, em `/run/media`, `/media` ou `/mnt`, que são as pastas que o container enxerga.
+Na primeira execução o script monta a imagem do container, o `hactool`, o tradutor de shaders e a lista de shaders (alguns minutos, com internet). A imagem fica salva em `build/setup/kingdom-setup.image`: uma execução seguinte sem a imagem no podman (outro store, offline) a carrega dali. A verificação de CPU, Vulkan e das bibliotecas do jogo (SDL3, opus, libvpx, zstd) e a tradução dos shaders (`totk --prepare-shaders`) rodam no sistema, fora do container, porque precisam da GPU: a tradução acontece depois que você fecha a janela. Os arquivos do jogo e a pasta de instalação precisam estar na sua home, em `/run/media`, `/media` ou `/mnt`, que são as pastas que o container enxerga.
 
 A janela é desenhada pelo WebKitGTK 4.1 que o container traz. `./kingdom-setup.sh --launch <pasta de instalação>` abre direto na tela de jogar ou atualizar daquela instalação. Com `GITHUB_TOKEN` definido no ambiente, o script o repassa ao container só pelo nome, e a busca de cheats da comunidade cobre todos os repositórios públicos ([cheats.md](cheats.md)).
 

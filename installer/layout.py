@@ -12,7 +12,7 @@ Release (docs/installer.md "Release layout"), root = the unpacked folder:
                             include/ + lib/ of Vulkan, SDL3, Opus, libvpx and VMA (build_game.py --deps)
     bin/                    totk_xlate.exe (+ totk_xlate.id), hactool.exe, ninja.exe, SDL3.dll, libopus-0.dll
     data/shader_list.tsv    the MacNativeGames shader list
-    data/pgo-<v>.profdata   the execution profile the update's code is compiled with (tools/pgo.py; Windows only);
+    data/pgo-<v>.profdata   the execution profile the update's code is compiled with (tools/pgo.py);
                             without one the game is built at -O1
     totk.ini.example
     VERSION                 the release version, one line
@@ -47,6 +47,43 @@ from pathlib import Path
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
 UCRT = Path(r'C:\msys64\ucrt64\bin')
+# Every step that runs recomp/gen.py and the other tools (release python/ bundles the same imports).
+_TOOL_PYTHON_PROBE = 'import numpy,lz4,cryptography'
+KINGDOM_TOOL_PYTHON = Path('/opt/venv/bin/python')
+
+
+def tool_python_ok(exe):
+    """True when exe is a Python that can run the lifter and extract scripts."""
+    path = Path(exe)
+    if not path.is_file():
+        return False
+    try:
+        r = subprocess.run([str(path), '-c', _TOOL_PYTHON_PROBE], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def dev_tool_python(root):
+    """Python for dev-mode install steps: the embeddable tree when built, else the first interpreter that imports the
+    tools' packages. On Linux, kingdom-setup.sh runs the window in a container whose /opt/venv matches
+    tools/requirements-installer.txt."""
+    root = Path(root)
+    embed = root / 'build' / 'py314-embed' / 'py' / ('python' + EXE)
+    venv = root / '.venv' / ('Scripts/python.exe' if WIN else 'bin/python')
+    candidates = []
+    for path in (embed, Path(sys.executable), KINGDOM_TOOL_PYTHON, venv):
+        if path.is_file():
+            candidates.append(path)
+    seen = set()
+    for path in candidates:
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        if tool_python_ok(path):
+            return path
+    return candidates[0] if candidates else Path(sys.executable)
 SUPPORTED = ('1.2.1', '1.4.3', '1.1.0')   # updates the installer builds; the check identifies the player's by hash
 KIT = 'build-kit'   # the build kit's folder in the install folder
 # What the build kit holds of a release folder (tools/make_release.py writes them): all but TotK-Setup.exe. licenses/
@@ -74,7 +111,7 @@ class Layout:
     llvm: Path            # llvm-mingw tree; on Linux the tree with bin/clang (a release's, or the system's /usr)
     deps: Path | None     # include/ and lib/ for the link; None: the system's (Linux dev mode)
     runtime: Path         # runtime headers and install-side sources
-    runtime_lib: Path     # libtotkrt.a
+    runtime_lib: Path | None  # libtotkrt.a; None builds the runtime with a development install
     ninja: Path
     hactool: Path
     xlate: Path           # totk_xlate.exe; a totk_xlate.id beside it is copied too
@@ -84,7 +121,7 @@ class Layout:
     temp: Path | None = None
     sysroot: Path | None = None       # Linux release: what the game links against, instead of the host's
     runtime_lib_v2: Path | None = None   # libtotkrt-v2.a: the runtime for CPUs without AVX2 (build_game.py --cpu v2)
-    pgo_dir: Path | None = None       # pgo-<v>.profdata (tools/pgo.py); None: no profiles (Linux)
+    pgo_dir: Path | None = None       # pgo-<v>.profdata (tools/pgo.py); None: no profiles
 
     @property
     def clang(self):
@@ -154,7 +191,7 @@ def release_layout(root):
         xlate=root / 'bin' / ('totk_xlate' + EXE),
         dlls=(root / 'bin' / 'SDL3.dll', root / 'bin' / 'libopus-0.dll') if WIN else (root / 'bin' / 'libSDL3.so.0',),
         shader_list=root / 'data' / 'shader_list.tsv', ini_example=root / 'totk.ini.example',
-        pgo_dir=root / 'data' if WIN else None,
+        pgo_dir=root / 'data',   # a Linux release built with make_release_linux.py --no-pgo carries none
         # None: the install folder's TEMP_IN_DEST (temp_for). Windows: the rebuild's working state stays with the install
         # and its build kit. Linux: the AppImage is mounted read-only, and on a Steam Deck /home is often too full for
         # the generated C while the install folder is on the SD card
@@ -167,13 +204,12 @@ def dev_layout(root):
         return dev_layout_posix(root)
     commit = subprocess.run(['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'], capture_output=True,
                             text=True).stdout.strip()
-    embed = root / 'build' / 'py314-embed' / 'py' / ('python' + EXE)
     trees = sorted(p.parent.parent for p in (root / 'toolchain').glob('llvm-mingw-*/llvm-mingw-*/bin/clang' + EXE))
     deps = root / 'toolchain' / 'deps-mingw'
     semver = (root / 'VERSION').read_text(encoding='utf-8').strip()
     return Layout(
         root=root, dev=True, release=f'{semver}-dev+{commit or "unknown"}',
-        python=embed if embed.is_file() else Path(sys.executable),
+        python=dev_tool_python(root),
         tools=root / 'tools', recomp=root / 'recomp',
         llvm=trees[-1] if trees else root / 'toolchain' / 'llvm-mingw-missing', deps=deps,
         runtime=root / 'runtime', runtime_lib=root / 'build' / 'install-rtlib' / 'libtotkrt.a',
@@ -195,7 +231,7 @@ def dev_layout_posix(root):
     semver = (root / 'VERSION').read_text(encoding='utf-8').strip()
     return Layout(
         root=root, dev=True, release=f'{semver}-dev+{dev_commit(root) or "unknown"}',
-        python=Path(sys.executable), tools=root / 'tools', recomp=root / 'recomp',
+        python=dev_tool_python(root), tools=root / 'tools', recomp=root / 'recomp',
         llvm=Path(clang).parent.parent if clang else root / 'toolchain' / 'clang-missing', deps=None,
         runtime=root / 'runtime', runtime_lib=root / 'build' / 'install-rtlib' / 'libtotkrt.a',
         runtime_lib_v2=root / 'build' / 'install-rtlib' / 'libtotkrt-v2.a',
