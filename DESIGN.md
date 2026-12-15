@@ -1,7 +1,8 @@
 # Kingdom Recomp design
 
-The look of the installer window (`installer/web/`) and the in-game menu (`runtime/ui/menu_theme.cpp`). Both follow the
-same tokens so the setup and the game feel like one product. The rules come from Emil Kowalski's design engineering
+The look of the installer window (`installer/web/`) and the in-game menu (`runtime/ui/theme.h`, `runtime/ui/theme.cpp`).
+Both follow the same tokens so the setup and the game feel like one product; the menu's palette in `theme.h` is the
+upstream 0.5.4 one (obsidian surfaces, gold title and primary action, Sheikah teal selection), close to the tokens below. The rules come from Emil Kowalski's design engineering
 skills ([emilkowalski/skills](https://github.com/emilkowalski/skills), MIT); the reason for each rule is written next to
 it so the next change keeps it.
 
@@ -46,7 +47,7 @@ interactive otherwise answers in Sheikah blue.
 | Screen change in the installer | opacity 0 to 1 and `translateY(6px)` to 0, 220 ms `--ease-out` | rare, so it may move; never from `scale(0)` |
 | Progress bar | width eased linearly | constant motion is linear |
 | Hover colour | 150 ms `ease`, only under `(hover: hover) and (pointer: fine)` | touch screens fire hover on tap |
-| In-game menu open | dim and window alpha 0 to 1 over 140 ms, ease-out | opened a few times a session: a short fade keeps the game from blinking away |
+| In-game menu open | instant | the upstream 0.5.4 layout draws its dim and side rail at once; F1 must answer on the same frame |
 | In-game menu close | instant | closing is a keyboard / pad action the player repeats; animating it makes the game feel slow to come back |
 | Tab change, row focus, list navigation | no animation | seen tens of times a minute |
 

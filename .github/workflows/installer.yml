@@ -1,0 +1,23 @@
+name: Installer regression checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xauth tk libxss1
+      - run: python -m pip install -r tools/requirements-installer.txt
+      - run: python tests/installer_test.py
+      - run: xvfb-run -a python tests/installer_gui_test.py
+      - run: xvfb-run -a python tests/installer_inputs_test.py
+      - run: python tests/installer_updates_test.py
+      - run: python tests/installer_linux_shortcuts_test.py
+      - run: python tests/extract_skip_base_romfs_test.py
+      - run: bash -n kingdom-setup.sh

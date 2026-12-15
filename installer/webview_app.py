@@ -39,6 +39,17 @@ UI_ENV = 'TOTK_INSTALLER_UI'
 CHEATS_TOOL = 'cheats_fetch.py'
 
 
+def open_file_types(kind):
+    """File filters for pywebview.create_file_dialog: exactly one 'label (*.ext;...)' per entry (webview.util.parse_file_type).
+
+    ui.type_game and ui.type_keys in the catalogs already carry '(NSP, ...)' or '(*.keys)'; appending another
+    ' (*.nsp;...)' leaves two parenthesis groups and the parser raises, so OPEN dialogs never open (FOLDER fields work).
+    """
+    if kind == 'keys':
+        return ('Keys (*.keys;*.KEYS)', 'All files (*)')
+    return ('Game files (*.nsp;*.xci;*.nsz;*.xcz;*.NSP;*.XCI;*.NSZ;*.XCZ)', 'All files (*)')
+
+
 def load_webview():
     """The pywebview module when it and a web engine can draw here, else None (the Tk window opens instead)."""
     if os.environ.get(UI_ENV, '').lower() == 'tk':
@@ -160,15 +171,11 @@ class Api:
     def pick(self, kind):
         """A file or folder dialog for a form field; '' when cancelled."""
         import webview
-        cat = self._cat
         if kind in ('firmware', 'dest'):
             got = self._window.create_file_dialog(webview.FileDialog.FOLDER, allow_multiple=False)
         else:
-            if kind == 'keys':
-                types = (f'{cat("ui.type_keys")} (*.keys)', f'{cat("ui.type_all")} (*.*)')
-            else:
-                types = (f'{cat("ui.type_game")} (*.nsp;*.xci;*.nsz;*.xcz)', f'{cat("ui.type_all")} (*.*)')
-            got = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=types)
+            got = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                  file_types=open_file_types(kind))
         if not got:
             return ''
         return os.path.normpath(got[0] if isinstance(got, (list, tuple)) else got)
